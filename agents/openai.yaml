@@ -1,0 +1,7 @@
+interface:
+  display_name: "拔尖创新人才全字段采集"
+  short_description: "按人名或奖项系统检索网站全部字段资料，核验ORCID与代表作，生成带逐字段来源证据的Excel档案"
+  default_prompt: "请使用 award-talent-ingest，按人名或奖项入口走完整系统流程，覆盖网站全部分组的字段（查不到留空并记录原因），输出带逐字段来源证据的 Excel 和 Markdown 档案。"
+
+policy:
+  allow_implicit_invocation: true
