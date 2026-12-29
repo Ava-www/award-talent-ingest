@@ -42,12 +42,13 @@
 ## 2. `field_evidence` 与 `sources.json` 写法
 
 ### `field_evidence`（字典，键为列索引的字符串 `'0'`–`'95'`）
-- 每一个非空的检索类字段（非脚本自动列）都尽量写一条：
-  - `url`：你看到那句话的真实网页 URL（不是搜索结果页 URL，也不是把数据库内网 IP 写进去）。
+- **正式交付默认严格模式（不可妥协）**：每个非空的检索事实字段都必须写一条（缺一条就会报 error 拦截正式导出，而不是只给警告）：
+  - `url`：你看到那句话的真实网页 URL（不是搜索结果页 URL，也不是把数据库内网 IP 写进去）。该 URL 的正文**必须**同时保存到 `sources.json` 并传给 `--sources`，否则严格模式下报 `source_not_cached` / `sources_not_provided`。
   - `quote`：**从该网页正文中逐字复制**的一段原文（长度建议 12–220 字；英文可以就是一句英文原句，无需先翻译成中文再放进 quote）。程序比对时忽略大小写与空白差异，但不允许你改词或把两句相隔很远的话拼成一句。
   - 若一个字段由两个来源合并支撑，可写成列表 `[{url, quote}, {url, quote}]`（脚本支持字典或列表）。
-- API 自动列（`51, 53, 56, 65, 71, 72, 73, 77, 78, 79, 80`）：直接采用 `verify_metrics.py` 输出结果中的 `evidence` 字典合并进 `field_evidence`（里面已自动写好 `url`、`quote` 和 `'kind': 'api'`，`audit_fields.py` 遇到 `kind=='api'` 不会拿去和网页正文比对，避免误报）。
-- 公式派生列 `50`（学术年龄）：给一条以 `47`（首个任职年）或 `43`（博士毕业年）来源页面为依据的证据，quote 可写原文履历句，备注公式。
+  - **基础锚定列 `{0, 1, 2, 17, 18, 20}`** 统一用顶层 `profile.url`（官方得主名单/个人页）作来源，导出 Sheet2 会自动附上该 URL。
+- **API 硬指标列**（`51, 53, 56, 65, 71, 72, 73, 77, 78, 79, 80`）：必须采用 `verify_metrics.py` 输出结果中的 `evidence` 字典合并进 `field_evidence`（带 `'kind': 'api'`、url 与说明统计口径的 quote）。**严禁手填 72/73/77–80 等数值而不附 API 证据**，否则报 `missing_api_evidence`。`77` 只在全生涯分页拉齐时填入，未拉全留空；`78/79/80` 为近期样本比例，quote 写明样本起止日期与论文数；获奖前五年指标存于 `metrics_detail.pre_award_5y` 与 `notes`。
+- 公式派生列 `50`（学术年龄）：由 `43`（博士毕业年）或 `47`（首个任职年）公式派生，要求 43 或 47 至少一个有值，同时建议给对应来源引句。
 
 ### `sources.json`（数组，传给脚本做原文包含核验）
 每读完一篇正文网页，就追加一条（不要只留搜索摘要，必须保留实际读到的正文）：
@@ -111,29 +112,37 @@ python3 <SKILL_DIR>/scripts/audit_fields.py \
   --out work/audit_report.json
 ```
 
-门禁标准：
-- **必须做到 0 个 error**（退出码 0）：包括无占位词、ORCID 校验位合法、经纬度方向格式正确、本科/硕士/博士学位年份不倒挂、所有带 quote 的证据都能在对应 URL 的缓存正文 `text` 中找到（不报 `quote_not_in_source` 或 `quote_too_short`）。
-- 若有 `missing_evidence` 警告：回头为未绑定来源的非空字段补上 `field_evidence`（实在补不上证据的来源就删掉该字段值让它留空，不要留无来源的数字或履历）。在交付给用户时说明 warnings 情况。
-- 审计 `ok: true` 后，才运行 `build_deliverables.py` 生成最终 Excel / Markdown / zip 交付包（建议同样带上 `--sources work/sources.json`；生成脚本自带门禁，若有 error 会只写 `audit_report.json` 并以退出码 2 拒绝输出正式 Excel，只有排查问题需要导出诊断稿时才显式加 `--allow-errors`）。若用户要求更严格，可加 `--strict-evidence`（此模式下除 `{0,1,2,17,18,20}` 官方名单锚定列与 API 自动列外，其他所有非空字段都必须有 `field_evidence`）。
+门禁标准（`audit_fields.py` 与 `build_deliverables.py` **默认严格一致**，内部审计不会偷偷关掉严格开关）：
+- **必须做到 0 个 error**（退出码 0），error 规则包括：
+  1. 基础格式类：`placeholder`、`orcid_checksum`（MOD 11-2）、`geo_format`/`geo_range`、硬指标整数/四位小数格式（`api_int_format`/`api_ratio_format`）、`year_order`；
+  2. 证据链完整性类：`missing_evidence`（非空事实字段无 `{url, quote}`）、`missing_api_evidence`（API 硬指标手填无 `kind=api` 证据）、`sources_not_provided`（未传 `--sources`）、`source_not_cached`（来源 URL 不在正文缓存）、`quote_not_in_source`（引句不在正文原句中）、`quote_too_short`；
+  3. **字段-证据语义对应核对**（确定性规则护栏，针对已通过原文逐字匹配的引句）：
+     - `semantic_evidence_mismatch`：学历/学位类字段（12/13 及列名含“学历/学位”）的引句不含任何学历、学位或毕业线索（如“母亲是小学教师”可支持母亲职业，**不能**支持母亲最高学历）；
+     - `kinship_evidence_mismatch`：列名以“父亲/母亲/配偶”开头时，引句未出现对应亲属称谓词（防止拿本人或导师履历冒充父母经历）；
+     - `year_value_not_in_quote`：纯年份字段（列名以“年份”结尾）填写的 4 位年份未出现在已核验原文引句中（防止张冠李戴引用别的事件年份）。
+     - 说明：语义核对是“防止明显错配”的规则护栏，对职业等开放词汇的语义最终仍由模型结合 `notes` 人工复核，脚本对罕见职业词仅给 `check_occupation_semantics` 警告提醒，不误杀。
+  4. 跨档案重复：`duplicate_id`（同一批次两个档案使用同一编号）。**注意区分**：编号规则 `年份-学科-中文姓名` 是“获奖事件编号”，同一人两次获奖在库内按不同年份各建一条独立编号并互注（如 `2018-计算机科学-杰弗里·辛顿` 与 `2024-物理学-杰弗里·辛顿`），这是合法设计；拦截的是同一批中两条记录误用同一个编号导致文件覆盖或重复入库。加载档案时脚本**不会**按 id 静默去重吞记录，导出时文件名也做防碰撞处理，绝不后写覆盖前写。
+- 查不到或补不上可靠证据的非空字段：最稳妥的处理是**把字段值清空留 `''`** 并在 `notes` 写明已查渠道与留空原因。`build_deliverables.py` 在审计被拦截时会自动写出 `candidates_pending.json`（保留待核候选字段值与原因，供核对）；只有显式传 `--allow-errors` 才会导出草稿，且文件名强制为 `拔尖创新人才档案_候选诊断稿_未过审.xlsx` 并带醒目标记。
 
 ## 7. 禁联网沙箱（如部分 ChatGPT 环境）的兜底工作流
 
 有些云端沙箱（如 ChatGPT 代码解释器）禁止 Python 直接发起 HTTPS 连接，但允许模型使用内置网页浏览/搜索工具（如 `web.run` / 网页读取）。本 Skill 对此专门兼容：
 
 1. **指标 API 离线两轮跑**：
-   - 第一轮直接运行 `verify_metrics.py ... --offline`（加 `--offline` 可瞬间跳过无效直连等待），脚本会从缓存 `api_cache/` 读已有响应，把没缓存的 OpenAlex / ORCID / Open-Meteo URL 写进 `missing_urls.txt`。
-   - Agent 用**自己的网页工具**逐个访问 `missing_urls.txt` 里的 URL（OpenAlex 和 ORCID 链接在浏览器里打开返回的就是纯 JSON 文本），把返回的 JSON 内容保存为文件。
-   - 用 Python 标准库为每个 URL 计算缓存文件名：
+   - 第一轮直接运行 `verify_metrics.py ... --offline`（加 `--offline` 可瞬间跳过无效直连等待），脚本会从缓存 `api_cache/` 读已有响应，把没缓存的 OpenAlex / ORCID / Open-Meteo URL 写进 `missing_urls.txt`（**写入前已自动剥离 `api_key`，文件中绝无密钥**）。
+   - Agent 用**自己的网页工具**逐个访问 `missing_urls.txt` 里的 URL（OpenAlex 和 ORCID 链接在浏览器里打开返回的就是纯 JSON 文本；**不要自行往 URL 后面拼接 `api_key`**），把返回的 JSON 内容保存为文件。
+   - 用 Python 标准库为每个 URL 计算缓存文件名（`url` 直接取 `missing_urls.txt` 里那一行原文）：
      ```python
      import hashlib, json
      from pathlib import Path
      def save_api_cache(cache_dir, url, json_text):
-         fn = Path(cache_dir) / (hashlib.sha256(url.encode('utf-8')).hexdigest()[:32] + '.json')
+         clean_url = url.strip()  # missing_urls.txt 每行已是去 api_key 的规范 URL
+         fn = Path(cache_dir) / (hashlib.sha256(clean_url.encode('utf-8')).hexdigest()[:32] + '.json')
          obj = json.loads(json_text)  # 确保存进去的是合法 JSON 对象
          fn.parent.mkdir(parents=True, exist_ok=True)
          fn.write_text(json.dumps(obj, ensure_ascii=False), encoding='utf-8')
      ```
-     **注意 URL 必须和 `missing_urls.txt` 中的字符串一字不差**（参数顺序、URL 编码都要一致，因为文件名按该 URL 字符串哈希计算）。保存后再跑一次 `verify_metrics.py`（仍可带 `--offline`）即可从缓存完成计算并产出全部 `evidence`。
+     **注意 `url` 必须与 `missing_urls.txt` 中的字符串一字不差**（参数顺序、URL 编码都要一致，因为内部缓存文件名就是按去密钥 URL 字符串哈希计算的，等价于 `metrics_core.cache_file_name(url)`）。保存后再跑一次 `verify_metrics.py`（仍可带 `--offline`）即可从缓存完成计算并产出全部 `evidence`。
 2. **网页证据来源**：`sources.json` 里 `text` 直接放 Agent 网页工具抓回来的页面正文，`field_evidence` 的 `url` 用该网页地址，后续 `audit_fields.py` 本地比对不依赖网络，照常能抓出假引句。
 3. **照片获取**：若沙箱 Python 下不了图片，用浏览工具下载图片或先保存到本地文件再调用 `fetch_photo.py --file ... --out ...`。
 4. **数据库脚本不在沙箱里调用**：在没有 `upsert_base.py` 或没有本地 `127.0.0.1:18769` 服务的环境（比如 ChatGPT 云端），只输出通用交付包（Excel + Markdown + JSON），把 zip 下载链接发给用户即可。

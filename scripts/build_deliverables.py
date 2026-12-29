@@ -52,16 +52,21 @@ def evidence_rows_for(prof, meta):
         elif evs:
             for x in evs:
                 rows.append([prof.get('id', ''), v[1], gname, c, meta['fields'][c], val, x.get('url', ''), x.get('quote', ''), x.get('kind', 'web')])
+        elif c in af.ANCHOR_COLS and str(prof.get('url') or '').strip():
+            rows.append([prof.get('id', ''), v[1], gname, c, meta['fields'][c], val, str(prof.get('url')).strip(), '基础身份/奖项锚定列，统一以官方得主名单页或个人官方页（profile.url）为来源', 'official_page'])
         else:
             rows.append([prof.get('id', ''), v[1], gname, c, meta['fields'][c], val, '（未单独绑定字段级证据，见 notes）', prof.get('notes', '')[:500] if isinstance(prof.get('notes'), str) else str(prof.get('notes', ''))[:500], 'notes'])
     return rows
 
 
-def build_markdown(prof, audit_res, fields, include_doi=False):
+def build_markdown(prof, audit_res, fields, include_doi=False, candidate_draft=False):
     v = prof['v']
     evid = prof.get('field_evidence') or {}
     notes = prof.get('notes', '')
-    qstatus = '通过（0 错误）' if audit_res['ok'] else f"存在 {audit_res['error_count']} 个错误待修复"
+    if candidate_draft:
+        qstatus = '候选诊断稿（存在未过审字段，仅供核对候选，不可作为正式档案使用）'
+    else:
+        qstatus = '正式档案通过严格审计（0 错误，事实字段均经原文核验）' if audit_res['ok'] else f"存在 {audit_res['error_count']} 个错误"
     lines = [
         f"# {v[1]}（{v[2] or v[1]}）拔尖创新人才档案",
         '',
@@ -109,7 +114,7 @@ def build_markdown(prof, audit_res, fields, include_doi=False):
     return '\n'.join(lines) + '\n'
 
 
-def write_excel(path_xlsx, profiles, audits, fields_meta, audit_summary, include_doi):
+def write_excel(path_xlsx, profiles, audits, fields_meta, audit_summary, include_doi, candidate_draft=False):
     try:
         from openpyxl import Workbook
         from openpyxl.styles import Font, Alignment, PatternFill, Border, Side
@@ -196,6 +201,7 @@ def write_excel(path_xlsx, profiles, audits, fields_meta, audit_summary, include
     today = datetime.date.today().isoformat()
     notes_rows = [
         ['说明项', '内容'],
+        ['档案性质', '候选诊断稿（含未过审字段，仅供核对，不可直接作为正式档案/入库表）' if candidate_draft else '正式档案（默认严格证据门禁已通过：事实字段含来源URL+原文引句并经正文缓存核对）'],
         ['生成日期', today],
         ['列口径', f'默认展示 {len(keep)} 列（隐藏代表作DOI列索引56；内部JSON仍保留完整96列）'],
         ['经纬度格式', '统一为「北纬/南纬 XX.XXXX°，东经/西经 YY.YYYY°」四位小数方向格式'],
@@ -217,7 +223,7 @@ def write_excel(path_xlsx, profiles, audits, fields_meta, audit_summary, include
     for r_idx, row in enumerate(notes_rows, 1):
         for c_idx, val in enumerate(row, 1):
             cell = ws3.cell(row=r_idx, column=c_idx, value=val)
-            cell.font = font_hdr if r_idx in (1, 9) else font_body
+            cell.font = font_hdr if r_idx in (1, 10) else font_body
             cell.alignment = align_body
     for i, w in enumerate([26, 16, 12, 10, 10, 16, 80, 60], 1):
         ws3.column_dimensions[get_column_letter(i)].width = w
@@ -226,10 +232,11 @@ def write_excel(path_xlsx, profiles, audits, fields_meta, audit_summary, include
     return True
 
 
-def write_csv_fallback(out_dir, profiles, audits, fields_meta, include_doi):
+def write_csv_fallback(out_dir, profiles, audits, fields_meta, include_doi, candidate_draft=False):
     fields = fields_meta['fields']
     keep = [i for i in range(96) if i != 56 or include_doi]
-    p1 = out_dir / '拔尖创新人才档案_主表.csv'
+    prefix = '拔尖创新人才档案_候选诊断稿_未过审' if candidate_draft else '拔尖创新人才档案_主表'
+    p1 = out_dir / f'{prefix}.csv'
     with open(p1, 'w', encoding='utf-8-sig', newline='') as f:
         w = csv.writer(f)
         w.writerow([fields[i] for i in keep])
@@ -250,8 +257,11 @@ def main():
     ap.add_argument('--profiles', required=True, help='profile JSON 路径或包含 profile.json 的目录（支持数组、{records:[]} 或单人 dict）')
     ap.add_argument('--out-dir', required=True, help='输出目录')
     ap.add_argument('--include-doi-col', action='store_true', help='在 Excel/Markdown 中也展示第56列代表作DOI（默认隐藏）')
-    ap.add_argument('--sources', default='', help='可选：sources.json 正文缓存（提供后生成前也核对 quote 是否出自原文）')
-    ap.add_argument('--allow-errors', action='store_true', help='显式允许在审计存在 error 时仍导出诊断稿（默认拦截，要求先修正档案）')
+    ap.add_argument('--sources', default='', help='正式导出强烈建议且默认必需：sources.json 正文缓存（非API事实字段必须核对引句出自缓存正文）')
+    ap.add_argument('--no-strict-evidence', dest='strict_evidence', action='store_false', default=True,
+                    help='非正式预览模式：缺证据仅警告；如需据此导出请务必加 --allow-errors（正式导出默认严格拦截）')
+    ap.add_argument('--allow-uncached-sources', action='store_true', help='允许证据 URL 不在 --sources 正文缓存中（默认拦截）')
+    ap.add_argument('--allow-errors', action='store_true', help='显式导出候选诊断稿（文件名明确标“候选诊断稿_未过审”，未过审字段另存 candidates_pending.json）')
     ap.add_argument('--zip', dest='zip_path', default='', help='可选：额外把整个交付目录打包为指定 zip 路径')
     args = ap.parse_args()
 
@@ -263,28 +273,62 @@ def main():
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     sources_idx = af.load_sources_index(args.sources)
-    audits = [af.audit_one(p, sources_idx=sources_idx) for p in profiles]
+    audits = [af.audit_one(p, sources_idx=sources_idx,
+                           strict_evidence=args.strict_evidence,
+                           require_source_text=not args.allow_uncached_sources) for p in profiles]
+    audits = af.apply_cross_record_errors(audits, profiles)
     audit_report = {'ok': all(a['ok'] for a in audits), 'total_people': len(profiles), 'people': audits}
     (out_dir / 'audit_report.json').write_text(json.dumps(audit_report, ensure_ascii=False, indent=2), encoding='utf-8')
+
+    # 凡有字段未过证据门禁，就生成“候选保留清单”（缺证据但已填值的字段供人工核对或补证，绝不混称正式已证实数据）
+    pending_candidates = []
+    for p, a in zip(profiles, audits):
+        bad_items = [e for e in a['errors'] if e.get('rule') in af.CANDIDATE_FIELD_RULES]
+        if bad_items:
+            v = p['v']
+            pending_candidates.append({
+                'id': a['id'], 'name': a['name'],
+                'pending_fields': [{'col': e['col'], 'field': fields[e['col']] if isinstance(e.get('col'), int) and 0 <= e['col'] < 96 else '',
+                                    'current_value': v[e['col']] if isinstance(e.get('col'), int) and 0 <= e['col'] < 96 else '',
+                                    'rule': e['rule'], 'reason': e['msg']} for e in bad_items],
+                'action_hint': '以上字段保留为待核候选：请补齐对应 URL 的原文引句与正文缓存，或将无充分依据的字段值清空后再跑正式导出。',
+            })
+    if pending_candidates:
+        (out_dir / 'candidates_pending.json').write_text(json.dumps(pending_candidates, ensure_ascii=False, indent=2), encoding='utf-8')
+    elif (out_dir / 'candidates_pending.json').exists():
+        (out_dir / 'candidates_pending.json').unlink()
 
     if not audit_report['ok'] and not args.allow_errors:
         bad = [(a['id'], a['error_count']) for a in audits if not a['ok']]
         print(json.dumps({'ok': False, 'delivered': False, 'audit_report': str(out_dir / 'audit_report.json'),
+                          'candidates_pending': str(out_dir / 'candidates_pending.json') if pending_candidates else '',
                           'people_with_errors': bad,
-                          'hint': '档案未通过审计门禁（存在 error）。请按 audit_report.json 修正字段或 quote 后重跑；如确需导出诊断稿请加 --allow-errors。'}, ensure_ascii=False))
+                          'hint': '档案未通过默认严格审计门禁（存在 error）。请按 audit_report.json 补证或清空无依据字段后重跑；未过审候选已列在 candidates_pending.json。如确需导出供人工核对的草稿，可加 --allow-errors（文件名会明确标注“候选诊断稿_未过审”）。'}, ensure_ascii=False))
         sys.exit(2)
 
-    # 把 Markdown / JSON 生成放在审计门禁之后（此处仅在审计通过或 --allow-errors 时执行）
+    candidate_draft = (not audit_report['ok']) or args.allow_errors or not args.strict_evidence
+    # 文件名防覆盖：同批内相同 safe_name 绝不互相覆盖；重复 id 仍会触发 duplicate_id 审计记录
     (out_dir / 'markdown').mkdir(exist_ok=True)
     (out_dir / 'json').mkdir(exist_ok=True)
+    used_names = {}
+    renamed_files = []
     for p, a in zip(profiles, audits):
-        fn = safe_name(p['v'][0] or f'{p["v"][18]}-{p["v"][1]}')
+        base_fn = safe_name(p['v'][0] or f'{p["v"][18]}-{p["v"][1]}')
+        fn = base_fn
+        seq = 1
+        while fn.lower() in used_names:
+            seq += 1
+            fn = f'{base_fn}_{seq}'
+        if fn != base_fn:
+            renamed_files.append({'id': p.get('id'), 'base_name': base_fn, 'saved_as': fn})
+        used_names[fn.lower()] = True
         (out_dir / 'json' / f'{fn}.json').write_text(json.dumps(p, ensure_ascii=False, indent=2), encoding='utf-8')
-        (out_dir / 'markdown' / f'{fn}.md').write_text(build_markdown(p, a, fields, args.include_doi_col), encoding='utf-8')
+        (out_dir / 'markdown' / f'{fn}.md').write_text(build_markdown(p, a, fields, args.include_doi_col, candidate_draft=candidate_draft), encoding='utf-8')
 
-    xlsx_path = out_dir / '拔尖创新人才档案_汇总.xlsx'
-    has_xlsx = write_excel(xlsx_path, profiles, audits, fields_meta, {}, args.include_doi_col)
-    main_file = str(xlsx_path) if has_xlsx else write_csv_fallback(out_dir, profiles, audits, fields_meta, args.include_doi_col)
+    xlsx_name = '拔尖创新人才档案_候选诊断稿_未过审.xlsx' if candidate_draft else '拔尖创新人才档案_汇总.xlsx'
+    xlsx_path = out_dir / xlsx_name
+    has_xlsx = write_excel(xlsx_path, profiles, audits, fields_meta, {}, args.include_doi_col, candidate_draft=candidate_draft)
+    main_file = str(xlsx_path) if has_xlsx else write_csv_fallback(out_dir, profiles, audits, fields_meta, args.include_doi_col, candidate_draft=candidate_draft)
 
     zip_path = ''
     if args.zip_path:
@@ -297,6 +341,8 @@ def main():
 
     print(json.dumps({
         'ok': True, 'people': len(profiles), 'excel_format': 'xlsx' if has_xlsx else 'csv(openpyxl未安装)',
+        'is_candidate_draft': candidate_draft, 'renamed_files_for_collision_avoidance': renamed_files,
+        'candidates_pending_file': str(out_dir / 'candidates_pending.json') if pending_candidates else '',
         'main_file': main_file, 'out_dir': str(out_dir), 'zip_path': zip_path,
         'all_audit_clean': audit_report['ok'],
     }, ensure_ascii=False))

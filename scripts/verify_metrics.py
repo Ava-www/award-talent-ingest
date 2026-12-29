@@ -4,6 +4,7 @@
 支持 OpenAlex Key（--api-key 或环境变量 OPENALEX_API_KEY，可缺省），以及禁联网沙箱的缓存重跑模式。"""
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -38,7 +39,8 @@ def main():
     ap.add_argument('--cache-dir', default='', help='API JSON 缓存目录（默认 <output所在目录>/api_cache 或 ./api_cache）')
     ap.add_argument('--offline', action='store_true', help='离线模式：不直连网络，只读缓存并把缺失 URL 写入 missing_urls.txt（供无联网 Python 的沙箱使用）')
     ap.add_argument('--no-network', action='store_true', help='跳过合作网络指标(77–80)计算以节省请求')
-    ap.add_argument('--max-works', type=int, default=400, help='合作网络指标扫描的最大论文样本数（默认400，须为200的整数倍以内页数）')
+    ap.add_argument('--max-works', type=int, default=400, help='78–80 合作网络比例/密度指标采用的近期论文样本数（默认400；77累计合作者另按全生涯分页拉齐计算）')
+    ap.add_argument('--known-dois', default='', help='可选：本人官方主页/官方自传列出的代表作 DOI（多个用英文分号或逗号分隔），用于与任职机构交叉确认 OpenAlex 本人节点')
     args = ap.parse_args()
 
     out_path = Path(args.output) if args.output else None
@@ -61,8 +63,16 @@ def main():
     elif isinstance(obj.get('sources'), list):
         sources = obj['sources']
 
-    r = mc.enrich(v, sources, oa_id_hint=str(obj.get('oa_id', '') or ''), network=not args.no_network, max_works=max(200, args.max_works))
+    known_dois = []
+    for part in re.split(r'[;；,\s]+', args.known_dois or ''):
+        if part.startswith('10.'):
+            known_dois.append(part)
+    if isinstance(obj.get('known_dois'), list):
+        known_dois.extend(str(x).strip() for x in obj['known_dois'] if str(x).strip())
+
+    r = mc.enrich(v, sources, oa_id_hint=str(obj.get('oa_id', '') or ''), network=not args.no_network, max_works=max(200, args.max_works), known_dois=known_dois)
     found, notes, oa_id, evidence = r['found'], r['notes'], r['oa_id'], r['evidence']
+    metrics_detail = r.get('metrics_detail') or {}
     merged = list(v)
     for k, val in found.items():
         merged[int(k)] = val
@@ -70,6 +80,7 @@ def main():
     missing = mc.write_missing_urls(work_dir)
     result = dict(
         ok=True, oa_id=oa_id, found=found, notes=notes, evidence=evidence, merged_v=merged,
+        metrics_detail=metrics_detail,
         placeholder_free=not any('没有查到' in x or '未查到' in x for x in merged),
         offline_mode=args.offline, missing_urls_count=len(missing),
         missing_urls_file=str(work_dir / 'missing_urls.txt') if missing else '',
@@ -77,11 +88,11 @@ def main():
     )
     if missing:
         result['how_to_fill_missing'] = (
-            '部分 API URL 未取回（常见原因：沙箱禁 Python 联网，或未配 OpenAlex Key 导致共享 IP 每日免费预算耗尽返回 429）。两种解决办法任选：'
+            '部分 API URL 未取回（常见原因：沙箱禁 Python 联网，或未配 OpenAlex Key 导致共享 IP 每日免费预算耗尽返回 429）。安全说明：missing_urls.txt 中的 URL 已全部自动去除 api_key，可直接安全交给网页工具或他人查看，Key 只会在 Python 联网发请求瞬间临时附加。两种解决办法任选：'
             '(A 推荐批量任务) 让用户去 openalex.org 免费注册自己的 API Key（个人每天免费额度约10000积分，远高于无Key共享IP的约1000积分），'
-            '设置环境变量 OPENALEX_API_KEY 或加 --api-key 参数后重跑（先清空 cache_dir 下失败残留或加 --offline 前先联网拉齐）；'
-            '(B 无需 Key 兜底) Agent 用自带的网页浏览工具逐个访问 missing_urls.txt 中的 URL，把返回的原始 JSON 存为 cache_dir 下以 sha256(url)前32位命名的 .json 文件'
-            "（hashlib.sha256(url.encode('utf-8')).hexdigest()[:32]+'.json'），然后重新运行本命令（可带 --offline），即可从缓存完成核验。"
+            '设置环境变量 OPENALEX_API_KEY 或加 --api-key 参数后重跑；'
+            '(B 无需 Key 兜底) Agent 用自带的网页浏览工具逐个访问 missing_urls.txt 中的 URL（切勿自行拼接 api_key 参数），把返回的原始 JSON 存为 cache_dir 下以“该 URL 字符串（即 missing_urls.txt 每行原文）的 sha256 前32位”命名的 .json 文件'
+            "（hashlib.sha256(line.encode('utf-8')).hexdigest()[:32]+'.json'，与 metrics_core.cache_file_name(url) 完全一致），然后重新运行本命令（可带 --offline），即可从缓存完成核验。"
         )
     if out_path:
         out_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
