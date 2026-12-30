@@ -409,9 +409,31 @@ def _inst_match_one(target_org, inst_names, raws):
     return False, round(best_score, 4)
 
 
+def target_orgs_for(v):
+    """OpenAlex 机构比对的目标机构候选列表：优先英文规范机构名 v[58]，其次 v[21] 括号内英文机构片段，最后原 v[21]。
+    解决 v[21] 为纯中文机构描述（如“普林斯顿大学（美国）…”）而 v[58] 有 Princeton University 时 Jaccard=0 误拒本人的问题。
+    只取自同一人的 v[21]/v[58]，绝不引入外部他人机构。"""
+    cands = []
+    v58 = str(v[58] or '').strip()
+    if v58:
+        for part in re.split(r'[;；]', v58):
+            if part.strip() and re.search(r'[A-Za-z]{3,}', part):
+                cands.append(part.strip())
+    for m in re.finditer(r'[（(]([^（）()]*[A-Za-z][^（）()]*)[)）]', str(v[21] or '')):
+        s = m.group(1).strip()
+        if len(s) >= 4 and re.search(r'[A-Za-z]{3,}', s) and s.lower() not in ('usa', 'uk'):
+            cands.append(s)
+    v21 = str(v[21] or '').strip()
+    if v21:
+        cands.append(v21)
+    return list(dict.fromkeys(cands))
+
+
 def _author_aff_hit(a, target_org):
     """作者节点或单篇 authorship 与目标机构的最高机构相符得分（按单个机构上下文算 Jaccard/完整短语，不跨机构拼词）。
     兼容 author 节点（last_known_institutions / affiliations）与 authorship 对象（institutions / raw_affiliation_strings）。"""
+    if isinstance(target_org, (list, tuple, set)):
+        return max((_author_aff_hit(a, t) for t in target_org if t and str(t).strip()), default=0.0)
     if not target_org or not str(target_org).strip():
         return 0.0
     names, raws = [], []
@@ -439,6 +461,16 @@ def _author_aff_hit(a, target_org):
 
 def _authorship_byline_hit(auth_entry, target_org):
     """单篇论文署名单位与目标机构匹配（结构化 Jaccard>=0.6 或 raw 串完整机构短语包含），返回 (是否相符, 得分)。"""
+    if isinstance(target_org, (list, tuple, set)):
+        best_s = 0.0
+        for t in target_org:
+            if t and str(t).strip():
+                ok_t, sc_t = _authorship_byline_hit(auth_entry, t)
+                if sc_t > best_s:
+                    best_s = sc_t
+                if ok_t and sc_t >= 0.75:
+                    return True, sc_t
+        return (best_s >= 0.6), best_s
     if not target_org or not str(target_org).strip():
         return False, 0.0
     inst_names = [i.get('display_name', '') for i in (auth_entry.get('institutions') or []) if isinstance(i, dict)]
@@ -463,7 +495,7 @@ def find_openalex_author(v, verified_orcid='', known_dois=None, name_variants=No
     返回 (author_dict_or_None, how_str, pending_note_or_empty)。
     """
     en = clean_en_name(v[2])
-    org = v[21] or ''
+    org = target_orgs_for(v)
     if verified_orcid:
         oa = oa_author_by_orcid(verified_orcid)
         if oa and given_ok(oa.get('display_name', ''), en, name_variants=name_variants):
@@ -670,118 +702,215 @@ def works_query_url(self_oa_id, cursor='*'):
     return 'https://api.openalex.org/works?' + urllib.parse.urlencode(works_query_params(self_oa_id, cursor))
 
 
-def compute_network_stats_from_works(all_works, self_oa_id, max_works=400, fetched_complete=False, total_count=0, today=''):
-    """纯计算合作网络统计（不联网）：生成端 compute_network_metrics 与审计端缓存复算共用同一函数，保证公式零漂移。
-    - 77：仅 fetched_complete=True 时给全生涯去重合作者数；
-    - 78 国际合作比例：分母只纳入“全部署名作者均有机构国家代码”的论文（n78），机构国家缺失论文绝不计入非国际合作，单列缺失篇数；
-    - 79 跨机构比例：分母只纳入“全部署名作者均有机构信息”的论文（n79），机构缺失论文单列篇数；
-    - 80 合作网络密度：样本共现子网（高频至多300节点）。
+def default_density_window(today=None):
+    """第80列默认窗口：最近 10 个完整自然年（当前年份 Y 向前取 [Y-10, Y-1]，如 2026 年对应 2016–2025）。"""
+    yr = int(str(today or datetime.date.today().isoformat())[:4])
+    return (yr - 10, yr - 1)
+
+
+def _mc_short_id(u):
+    s = str(u or '')
+    if s.startswith('http'):
+        s = s.rstrip('/').split('/')[-1]
+    return s
+
+
+def _mc_fold_name(s):
+    import html as _html, unicodedata as _uni
+    t = _html.unescape(_html.unescape(str(s or '')))
+    t = ''.join(c for c in _uni.normalize('NFKD', t) if not _uni.combining(c))
+    return t.lower().strip()
+
+
+def compact_works_for_metrics(results, self_oa_id, focal_orcid=''):
+    """将 OpenAlex 原始 works JSON 压缩为指标计算元组，与数据库科研接口 compact_works_from_api 完全同构。
+    元组: [publication_year, cited_by_count, type, num_authors, self_found(0/1), [[author_key, [root_inst_ids], [countries]], ...]]
+    """
+    aid_short = str(self_oa_id or '').rstrip('/').split('/')[-1]
+    foc = str(focal_orcid or '').strip().replace('https://orcid.org/', '')
+    out = []
+    for w in (results or []):
+        auths = w.get('authorships') or []
+        rows = []
+        self_found = False
+        for au in auths:
+            aobj = au.get('author') or {}
+            ak = _mc_short_id(aobj.get('id'))
+            aorcid = str(aobj.get('orcid') or au.get('raw_orcid') or '').strip().replace('https://orcid.org/', '').lower()
+            if (ak and ak == aid_short) or (foc and aorcid and aorcid == foc):
+                ak = '@self'
+                self_found = True
+            elif not ak:
+                ak = 'n:' + _mc_fold_name(au.get('raw_author_name') or aobj.get('display_name') or '')[:40]
+            iids, ctry = [], []
+            for inst in (au.get('institutions') or []):
+                lin = inst.get('lineage') or []
+                ri = _mc_short_id(lin[0] if lin else inst.get('id'))
+                if ri and ri not in iids:
+                    iids.append(ri)
+            for c in (au.get('countries') or []):
+                if c and c not in ctry:
+                    ctry.append(c)
+            rows.append([ak, iids, ctry])
+        out.append([
+            int(w.get('publication_year') or 0),
+            int(w.get('cited_by_count') or 0),
+            str(w.get('type') or ''),
+            len(auths),
+            1 if self_found else 0,
+            rows,
+        ])
+    return out
+
+
+def calc_period_for_metrics(sub):
+    """与数据库科研接口 calc_period 完全相同的口径：剔除 paratext 后计算全生涯去重合作者、国际合作与跨机构比例。
+    分母规则：inst_known 为“至少含 1 个可解析根机构的作品数”，cross 为“根机构并集数 >= 2 的作品数”；country_known/intl 同理。"""
+    n = len(sub)
+    co = {}
+    inst_known = cross = country_known = intl = 0
+    for w in sub:
+        iids, ctrys = set(), set()
+        for ak, ii, cc in w[5]:
+            if ak != '@self':
+                co[ak] = co.get(ak, 0) + 1
+            iids.update(ii)
+            ctrys.update(cc)
+        if iids:
+            inst_known += 1
+            if len(iids) >= 2:
+                cross += 1
+        if ctrys:
+            country_known += 1
+            if len(ctrys) >= 2:
+                intl += 1
+    return {
+        'works': n, 'coauthors': len(co),
+        'cross_inst_ratio': (cross / inst_known) if inst_known else None,
+        'intl_ratio': (intl / country_known) if country_known else None,
+        'inst_known_works': inst_known, 'inst_missing_works': n - inst_known, 'multi_inst_works': cross,
+        'country_known_works': country_known, 'country_missing_works': n - country_known, 'intl_works': intl,
+    }
+
+
+def calc_collab_density_a(works_compact, short_aid, y0=2016, y1=2025, top_k=100):
+    """列 80 口径 A：窗口 [y0, y1] 十个完整自然年（含首尾自然年）、非 paratext 样本作品中，
+    按共同署名频次取前 top_k 合作者集合 S（排除本人 short_aid、'@self' 与未解析 author.id 的 'n:' 姓名项，同频次按 ID 字典序确定顺序）。
+    设实际纳入节点数 N=len(S)，在窗口样本内统计 S 内两两共同署名无向连边数 E（同篇内组合，去重），
+    密度 d = E / [N(N-1)/2]（保留 4 位小数）；N<2 时子网不存在、分母为 0，density=None（写入字段时留空）。
+    另给出剔除署名作者数 > 50 的超大合作组论文后的敏感性密度（仅作研究参考，不写入第 80 列）。"""
+    short_aid = str(short_aid or '').rstrip('/').split('/')[-1]
+    y0, y1 = int(y0), int(y1)
+    sub = [w for w in works_compact if w[2] != 'paratext' and y0 <= w[0] <= y1]
+    co_sets, freq = [], {}
+    for w in sub:
+        cs = {ak for ak, _ii, _cc in w[5] if ak and ak not in ('@self', short_aid) and not str(ak).startswith('n:')}
+        co_sets.append(cs)
+        for c in cs:
+            freq[c] = freq.get(c, 0) + 1
+    S = sorted(freq.keys(), key=lambda c: (-freq[c], c))[:int(top_k)]
+    S_set = set(S)
+    N = len(S)
+    ea, enb = set(), set()
+    for w, cs in zip(sub, co_sets):
+        pres = sorted(cs & S_set)
+        for i in range(len(pres)):
+            for j in range(i + 1, len(pres)):
+                ea.add((pres[i], pres[j]))
+                if w[3] <= 50:
+                    enb.add((pres[i], pres[j]))
+    den = N * (N - 1) // 2 if N >= 2 else 0
+    d = round(len(ea) / den, 4) if den else None
+    dnb = round(len(enb) / den, 4) if den else None
+    return {
+        'year_window': f'{y0}-{y1}', 'y0': y0, 'y1': y1, 'top_k_requested': int(top_k),
+        'works_in_window': len(sub), 'N_coauthors_selected': N, 'E_edges': len(ea), 'denom_max_edges': den,
+        'density': d, 'density_str': (f'{d:.4f}' if d is not None else ''),
+        'E_edges_excl_over50authors': len(enb), 'density_excl_over50authors': dnb,
+    }
+
+
+def compute_network_stats_from_works(all_works, self_oa_id, max_works=400, fetched_complete=False, total_count=0, today='', density_window=None, focal_orcid=''):
+    """纯计算合作网络指标（不联网）：生成端 compute_network_metrics 与审计端缓存复算共用同一函数，公式零漂移。
+    统一正式落表口径（v1.3.0 起与主库口径完全一致）：
+    - 77 累计合作者人数：全生涯非 paratext 作品的去重合作者集合大小（不含本人），仅在游标链完整 fetched_complete=True 时填写；
+    - 78 国际合作论文比例：全生涯非 paratext 作品中，机构国家并集>=2 个国家的论文数 / 至少含 1 个可解析机构国家代码的论文数
+      （剔除国家信息缺失论文、不计入非国际合作，单列缺失篇数）；游标链完整且分母>0 才填写，否则留空；
+    - 79 跨机构合作论文比例：全生涯非 paratext 作品中，根机构并集>=2 个机构的论文数 / 至少含 1 个可解析根机构的论文数；同上条件；
+    - 80 合作网络密度（口径 A，列名保留“合作网络密度”）：窗口 density_window（默认最近 10 个完整自然年，如 2016–2025）前 100 合作者子网密度
+      d=E/[N(N-1)/2]，N<2 或窗口样本未拉全则留空。旧“最近 N 篇样本”统计仅保留在 sample_detail 作为补充参考，不再写入正式 78/79/80。
     """
     self_oa_id = str(self_oa_id or '').rstrip('/').split('/')[-1]
     today = today or datetime.date.today().isoformat()
     all_works = list(all_works or [])
+    if density_window:
+        y0, y1 = int(density_window[0]), int(density_window[1])
+    else:
+        y0, y1 = default_density_window(today)
 
-    def work_coauthors(w):
-        out = []
-        for a in (w.get('authorships') or []):
-            aid_short = str(((a.get('author') or {}).get('id')) or '').rstrip('/').split('/')[-1]
-            if aid_short and aid_short != self_oa_id:
-                out.append(aid_short)
-        return sorted(set(out))
-
-    full_coauthor_set = set()
-    for w in all_works:
-        full_coauthor_set.update(work_coauthors(w))
-
-    sample_works = all_works[:max_works]
-    n_w = len(sample_works)
-    dates = sorted(d for d in ((w.get('publication_date') or '')[:10] for w in sample_works) if len(d) == 10)
-    sample_start = dates[0] if dates else ''
-    sample_end = dates[-1] if dates else ''
-
-    coauthors_sample = set()
-    n78 = n79 = intl = multi_inst = 0
-    freq = {}
-    pairs = set()
-    pair_map = {}
-    for w in sample_works:
-        aus = [a for a in (w.get('authorships') or []) if isinstance(a, dict)]
-        a_ids = work_coauthors(w)
-        inst_ids = set()
-        countries = set()
-        paper_country_complete = (len(aus) > 0)
-        paper_inst_complete = (len(aus) > 0)
-        for a in aus:
-            insts = [i for i in (a.get('institutions') or []) if isinstance(i, dict)]
-            raws = [r for r in (a.get('raw_affiliation_strings') or []) if r and str(r).strip()]
-            a_countries = [inst.get('country_code') for inst in insts if inst.get('country_code')]
-            if not a_countries:
-                paper_country_complete = False
-            if not insts and not raws:
-                paper_inst_complete = False
-            for inst in insts:
-                iid = inst.get('id')
-                cc = inst.get('country_code')
-                if iid:
-                    inst_ids.add(iid)
-                if cc:
-                    countries.add(cc)
-        for cid in a_ids:
-            coauthors_sample.add(cid)
-            freq[cid] = freq.get(cid, 0) + 1
-        if paper_country_complete:
-            n78 += 1
-            if len(countries) >= 2:
-                intl += 1
-        if paper_inst_complete:
-            n79 += 1
-            if len(inst_ids) >= 2:
-                multi_inst += 1
-        pair_map[w.get('id', str(len(pair_map)))] = a_ids
-
-    top_nodes = [k for k, _ in sorted(freq.items(), key=lambda kv: (-kv[1], kv[0]))[:300]]
-    n_nodes = len(top_nodes)
-    node_set = set(top_nodes)
-    for ids_list in pair_map.values():
-        pids = [x for x in ids_list if x in node_set]
-        for i in range(len(pids)):
-            for j in range(i + 1, len(pids)):
-                pairs.add((pids[i], pids[j]))
-    edges = len(pairs)
-    density = (2.0 * edges / (n_nodes * (n_nodes - 1))) if n_nodes >= 2 else 0.0
-
-    missing_c = n_w - n78
-    missing_i = n_w - n79
-    values = {'80': f'{density:.4f}'}
-    if n78 > 0:
-        values['78'] = f'{intl / n78:.4f}'
-    if n79 > 0:
-        values['79'] = f'{multi_inst / n79:.4f}'
-    if fetched_complete:
-        values['77'] = str(len(full_coauthor_set))
-
-    sample_meta_str = f'样本按 publication_date:desc 取最近 {n_w} 篇（非全生涯均值），样本发表日期范围 {sample_start} 至 {sample_end}，作者论文总数 {total_count}，查询日期 {today}'
-    quotes = {
-        '78': (f'OpenAlex {self_oa_id}：{sample_meta_str}；参与机构覆盖>=2个国家的国际合作论文 {intl} 篇，分母仅取机构国家信息完整论文 {n78} 篇'
-               f'（另 {missing_c} 篇因署名机构国家信息缺失未计入分母、不计为无国际合作），比例={intl}/{n78}={values.get("78", "")}' if n78 > 0 else ''),
-        '79': (f'OpenAlex {self_oa_id}：{sample_meta_str}；署名机构数>=2个的跨机构合作论文 {multi_inst} 篇，分母仅取机构信息完整论文 {n79} 篇'
-               f'（另 {missing_i} 篇因机构信息缺失未计入分母），比例={multi_inst}/{n79}={values.get("79", "")}' if n79 > 0 else ''),
-        '80': f'OpenAlex {self_oa_id}：{sample_meta_str}；取样本内最高频至多300位合作者（本样本实际 {n_nodes} 位）构成共现子网，无向边数={edges}，网络密度=2E/[N(N-1)]={density:.4f}',
-        '77': '',
-    }
+    # 保留旧近期样本统计供 metrics_detail 参考（绝不混入正式 78/79/80）
+    recent_compact = compact_works_for_metrics(all_works[:int(max_works)], self_oa_id, focal_orcid)
+    recent_career = calc_period_for_metrics(recent_compact)
+    rs_dates = sorted(d for d in ((w.get('publication_date') or '')[:10] for w in all_works[:int(max_works)]) if len(d) == 10)
     sample_detail = {
-        'sample_size_papers': n_w, 'date_start': sample_start, 'date_end': sample_end,
-        'max_works_cap': max_works,
-        'distinct_coauthors_in_sample': len(coauthors_sample),
-        'denominator_papers_78': n78, 'excluded_missing_country_papers_78': missing_c, 'international_papers': intl,
-        'denominator_papers_79': n79, 'excluded_missing_institution_papers_79': missing_i, 'multi_institution_papers': multi_inst,
-        'network_top_nodes_cap': 300, 'network_actual_nodes': n_nodes, 'network_edges': edges,
-        'note': '78/79/80 为近期论文样本指标（非全生涯均值，分析成长过程须结合样本起止发表日期 date_start~date_end）；78/79 分母已剔除机构/国家信息缺失论文并单列缺失篇数。77 仅在 career_coauthor_cumulative_complete=True 时为全生涯累计值。',
+        'note': '以下为旧“近期样本”参考统计，不写入正式 78/79/80（正式 78/79 为全生涯口径、80 为指定完整自然年前100合作者子网密度）',
+        'sample_size_papers_raw': min(len(all_works), int(max_works)),
+        'sample_size_papers_non_paratext': recent_career['works'],
+        'date_start': rs_dates[0] if rs_dates else '', 'date_end': rs_dates[-1] if rs_dates else '',
+        'intl_ratio_recent_sample': round(recent_career['intl_ratio'], 4) if recent_career['intl_ratio'] is not None else None,
+        'cross_inst_ratio_recent_sample': round(recent_career['cross_inst_ratio'], 4) if recent_career['cross_inst_ratio'] is not None else None,
+        'denominator_papers_78': recent_career['country_known_works'],
+        'excluded_missing_country_papers_78': recent_career['country_missing_works'],
+        'denominator_papers_79': recent_career['inst_known_works'],
+        'excluded_missing_institution_papers_79': recent_career['inst_missing_works'],
     }
-    return {'values': values, 'quotes': quotes, 'sample_meta_str': sample_meta_str, 'sample_detail': sample_detail, 'full_coauthor_set_size': len(full_coauthor_set)}
+
+    # 正式 77/78/79：全生涯非 paratext 口径
+    compact_all = compact_works_for_metrics(all_works, self_oa_id, focal_orcid)
+    non_para_all = [w for w in compact_all if w[2] != 'paratext']
+    pa = calc_period_for_metrics(non_para_all)
+
+    # 正式 80：指定窗口前100合作者子网密度
+    d80 = calc_collab_density_a(compact_all, self_oa_id, y0=y0, y1=y1, top_k=100)
+    pub_years = [w[0] for w in compact_all if w[0] > 0]
+    min_year_fetched = min(pub_years) if pub_years else None
+    window_complete = bool(fetched_complete or (min_year_fetched is not None and min_year_fetched <= y0))
+
+    values = {}
+    quotes = {'77': '', '78': '', '79': '', '80': ''}
+    if fetched_complete and pa['coauthors'] is not None:
+        values['77'] = str(pa['coauthors'])
+    if fetched_complete and pa['intl_ratio'] is not None:
+        values['78'] = f"{pa['intl_ratio']:.4f}"
+    if fetched_complete and pa['cross_inst_ratio'] is not None:
+        values['79'] = f"{pa['cross_inst_ratio']:.4f}"
+    if window_complete and d80['density_str']:
+        values['80'] = d80['density_str']
+
+    base_note = f'OpenAlex {self_oa_id}，查询日期 {today}；已剔除 paratext（非研究正文条目）'
+    if values.get('77'):
+        quotes['77'] = f'{base_note}：全生涯累计口径（游标分页已拉全 next_cursor 耗尽，纳入非 paratext 作品 {pa["works"]} 篇）去重合作者人数（不含本人）={pa["coauthors"]}'
+    if values.get('78'):
+        quotes['78'] = (f'{base_note}：全生涯非 paratext 口径，国际合作论文（机构国家并集>=2国）{pa["intl_works"]} 篇 / 含可解析国家信息分母 {pa["country_known_works"]} 篇'
+                        f'（另 {pa["country_missing_works"]} 篇因国家信息缺失剔除出分母、不计为非国际合作）={pa["intl_works"]}/{pa["country_known_works"]}={values["78"]}')
+    if values.get('79'):
+        quotes['79'] = (f'{base_note}：全生涯非 paratext 口径，跨机构合作论文（根机构并集>=2个机构）{pa["multi_inst_works"]} 篇 / 含可解析机构信息分母 {pa["inst_known_works"]} 篇'
+                        f'（另 {pa["inst_missing_works"]} 篇因机构信息缺失剔除出分母）={pa["multi_inst_works"]}/{pa["inst_known_works"]}={values["79"]}')
+    if values.get('80'):
+        quotes['80'] = (f'{base_note}：口径A合作者子网密度，窗口 {y0}–{y1} 十个完整自然年非 paratext 作品 {d80["works_in_window"]} 篇，'
+                        f'按合作频次取前100合作者集合（平局按作者ID字典序，排除本人与未解析ID姓名项，实际节点 N={d80["N_coauthors_selected"]}），'
+                        f'集合内共同署名无向连边 E={d80["E_edges"]}，最大可能边数 N(N-1)/2={d80["denom_max_edges"]}，密度 d=E/[N(N-1)/2]={values["80"]}')
+
+    return {
+        'values': values, 'quotes': quotes,
+        'sample_meta_str': f'旧近期样本 {recent_career["works"]} 篇非 paratext（仅供参考）',
+        'sample_detail': sample_detail,
+        'career_detail': pa, 'density_detail': d80, 'density_window': (y0, y1), 'window_complete': window_complete,
+        'full_coauthor_set_size': pa['coauthors'],
+    }
 
 
-def compute_network_metrics(oa_author, self_oa_id, max_works=400, award_year='', max_cumulative_works=10000):
+def compute_network_metrics(oa_author, self_oa_id, max_works=400, award_year='', max_cumulative_works=10000, density_window=None):
     """拉取全量分页后调用纯函数 compute_network_stats_from_works 计算（与审计缓存复算共用同一实现）。"""
     self_oa_id = str(self_oa_id or '').rstrip('/').split('/')[-1]
     today = datetime.date.today().isoformat()
@@ -811,7 +940,8 @@ def compute_network_metrics(oa_author, self_oa_id, max_works=400, award_year='',
         return {}
 
     fetched_complete = not cursor
-    core = compute_network_stats_from_works(all_works, self_oa_id, max_works=max_works, fetched_complete=fetched_complete, total_count=total_count, today=today)
+    foc_orc = str(oa_author.get('orcid') or '').replace('https://orcid.org/', '') if isinstance(oa_author, dict) else ''
+    core = compute_network_stats_from_works(all_works, self_oa_id, max_works=max_works, fetched_complete=fetched_complete, total_count=total_count, today=today, density_window=density_window, focal_orcid=foc_orc)
     values = dict(core['values'])
     quotes = dict(core['quotes'])
     detail = {
@@ -822,6 +952,10 @@ def compute_network_metrics(oa_author, self_oa_id, max_works=400, award_year='',
         'total_works_reported_by_openalex': total_count,
         'career_coauthor_cumulative_complete': bool(fetched_complete),
         'recent_sample_78_80': core['sample_detail'],
+        'col80_window_list': [int(core['density_window'][0]), int(core['density_window'][1])],
+        'col80_window_complete': bool(core['window_complete']),
+        'col80_density_detail': core['density_detail'],
+        'career_78_79_detail': core['career_detail'],
     }
 
     wc_card = oa_author.get('works_count') if isinstance(oa_author, dict) else None
@@ -962,7 +1096,8 @@ def enrich(v_in, research_sources=None, oa_id_hint='', network=True, max_works=4
 
     all_known_dois = [d for d in (known_dois or []) if d]
     if v[56].strip():
-        all_known_dois.extend(d for d in re.split(r'[;；,\s]+', v[56]) if DOI_LIKE(d))
+        from field_gates import split_doi_list
+        all_known_dois.extend(d for d in split_doi_list(v[56]) if DOI_LIKE(d))
 
     oa = None
     oa_how = ''
@@ -999,7 +1134,7 @@ def enrich(v_in, research_sources=None, oa_id_hint='', network=True, max_works=4
             if cand_oa and given_ok(cand_oa.get('display_name', ''), en, name_variants=name_variants):
                 node_oid = ((cand_oa.get('ids') or {}).get('orcid') or '').replace('https://orcid.org/', '')
                 oid_cross_ok = (bool(verified_orcid) and node_oid.lower() == verified_orcid.lower()) or bool(node_oid and orcid_matches(node_oid, en, name_variants=name_variants))
-                aff_score = _author_aff_hit(cand_oa, v[21])
+                aff_score = _author_aff_hit(cand_oa, target_orgs_for(v))
                 if oid_cross_ok or aff_score >= 0.6:
                     oa = cand_oa
                     oa_how = f'指定 OpenAlex 节点（oa_id_hint）经完整姓名+完整机构/ORCID 交叉核验一致（机构重合度 {aff_score:.2f}）'
@@ -1039,8 +1174,9 @@ def enrich(v_in, research_sources=None, oa_id_hint='', network=True, max_works=4
                     for col, val in vals.items():
                         if not v[int(col)].strip() and quotes.get(col):
                             found[col] = val
-                            evidence[col] = {'url': works_first_url, 'quote': quotes[col], 'kind': 'api', 'author_id': oa_id, 'max_works': max_works}
-                    notes.append('合作网络指标口径：77 为全生涯累计合作者（拉齐全量才填），78/79/80 为近期论文样本比例与密度（样本起止日期、论文数、查询日期见 quote；78/79 分母已剔除机构/国家缺失论文，缺失篇数见 metrics_detail.recent_sample_78_80）')
+                            evidence[col] = {'url': works_first_url, 'quote': quotes[col], 'kind': 'api', 'author_id': oa_id, 'max_works': max_works,
+                                             'density_window': list(metrics_detail.get('col80_window_list') or default_density_window())}
+                    notes.append('合作网络指标统一口径（v1.3.0）：77 为全生涯非 paratext 去重合作者（游标拉全才填）；78/79 为全生涯非 paratext 国际合作/跨机构比例（国家或机构缺失篇剔除出分母并单列，分母0或游标未拉全留空）；80 为口径A（窗口完整自然年见 quote 与 metrics_detail.col80_window_list，前100合作者子网密度 d=E/[N(N-1)/2]，排除本人与未解析ID姓名项，N<2 或窗口未拉全留空）')
                     if nm.get('pre_award_summary'):
                         notes.append(nm['pre_award_summary'])
                     if nm.get('partial_77_note'):

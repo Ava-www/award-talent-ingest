@@ -10,6 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import metrics_core as mc
+from field_gates import split_doi_list
 
 
 def build_v(obj):
@@ -39,7 +40,7 @@ def main():
     ap.add_argument('--cache-dir', default='', help='API JSON 缓存目录（默认 <output所在目录>/api_cache 或 ./api_cache）')
     ap.add_argument('--offline', action='store_true', help='离线模式：不直连网络，只读缓存并把缺失 URL 写入 missing_urls.txt（供无联网 Python 的沙箱使用）')
     ap.add_argument('--no-network', action='store_true', help='跳过合作网络指标(77–80)计算以节省请求')
-    ap.add_argument('--max-works', type=int, default=400, help='78–80 合作网络比例/密度指标采用的近期论文样本数（默认400；77累计合作者另按全生涯分页拉齐计算）')
+    ap.add_argument('--max-works', type=int, default=400, help='旧“近期样本”参考统计的样本数上限（默认400，仅记入 metrics_detail 参考）；正式 77/78/79 均为全生涯口径、80 为窗口前100合作者子网密度，不受该样本数限制')
     ap.add_argument('--known-dois', default='', help='可选：本人官方主页/官方自传列出的代表作 DOI（多个用英文分号或逗号分隔），用于与任职机构交叉确认 OpenAlex 本人节点')
     ap.add_argument('--name-variants', default='', help='可选：有官方来源支撑的有据姓名变体全名（分号分隔，用于中间名/昵称署名核对；不允许只写首字母）')
     ap.add_argument('--person-id', default='', help='可选：跨多次获奖稳定的人物标识（不传则优先用核名 ORCID，否则用英文全名+出生年生成）')
@@ -66,9 +67,7 @@ def main():
         sources = obj['sources']
 
     known_dois = []
-    for part in re.split(r'[;；,\s]+', args.known_dois or ''):
-        if part.startswith('10.'):
-            known_dois.append(part)
+    known_dois.extend(split_doi_list(args.known_dois or ''))
     if isinstance(obj.get('known_dois'), list):
         known_dois.extend(str(x).strip() for x in obj['known_dois'] if str(x).strip())
 

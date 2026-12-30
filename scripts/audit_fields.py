@@ -18,6 +18,7 @@ from pathlib import Path
 HERE_SCR = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE_SCR))
 import metrics_core as mc
+from field_gates import split_doi_list
 
 FIELDS_FP = Path(__file__).resolve().parent.parent / 'references' / 'fields.json'
 FIELDS_META = json.loads(FIELDS_FP.read_text(encoding='utf-8'))
@@ -297,7 +298,7 @@ def verify_api_evidence_value(col, val, api_evs, v, prof, cache_dirs):
         return False, 'cache_missing', 'api_response_not_cached', '列 65 未在 api_cache 找到该次 Open-Meteo 地理编码 JSON 响应（请传 verify_metrics 生成的 api_cache 目录）'
 
     if col in (51, 53, 56):
-        dois = [d.strip() for d in re.split(r'[;；]', v[56]) if d.strip()] if v[56].strip() else []
+        dois = split_doi_list(v[56]) if v[56].strip() else []
         if not dois:
             return False, 'mismatch', 'api_value_mismatch', f'列 {col} 非空但 v[56]（代表作DOI）为空，无法逐篇在 api_cache 核对作者署名'
         oa_id = ''
@@ -379,13 +380,19 @@ def verify_api_evidence_value(col, val, api_evs, v, prof, cache_dirs):
                 break
         max_works = int((prof.get('metrics_detail') or {}).get('max_works_used') or max_works)
         total_count = int(first_obj['meta'].get('count') or len(all_works))
-        core = mc.compute_network_stats_from_works(all_works, oa_id, max_works=max_works, fetched_complete=chain_complete, total_count=total_count)
+        dw = None
+        for ev in api_evs:
+            if isinstance(ev.get('density_window'), (list, tuple)) and len(ev['density_window']) == 2:
+                dw = ev['density_window']
+                break
+        if not dw:
+            dw = (prof.get('metrics_detail') or {}).get('col80_window_list')
+        core = mc.compute_network_stats_from_works(all_works, oa_id, max_works=max_works, fetched_complete=chain_complete, total_count=total_count, density_window=dw)
         expected = core['values'].get(str(col))
-        if col == 77 and (not chain_complete or expected is None):
-            return False, 'cache_missing', 'api_response_not_cached', '列 77 声称全生涯累计合作者，但 api_cache 中游标分页链未拉到底，无法复算全生涯值'
+        if col in (77, 78, 79) and (not chain_complete or expected is None):
+            return False, 'cache_missing', 'api_response_not_cached', f'列 {col} 为全生涯口径（需游标分页链完整且分母>0），当前 api_cache 游标链未拉到底或无有效分母，不能填写该值'
         if expected is None:
-            # 该列按生成规则本应留空（如机构信息全缺或窗口无有效样本）——非空填写即矛盾
-            return False, 'mismatch', 'api_value_mismatch', f'列 {col} 按缓存样本计算无有效分母（本应留空），当前却填了 {val}'
+            return False, 'mismatch', 'api_value_mismatch', f'列 {col} 按缓存游标链计算应留空（分母为0、窗口N<2或窗口未拉全），当前却填了 {val}'
         if expected != val:
             return False, 'mismatch', 'api_value_mismatch', f'列 {col} 填写值 {val} 与 api_cache 原始作品分页复算结果 {expected} 不一致（疑似手改数值）'
         return True, '', '', ''
@@ -573,7 +580,7 @@ def audit_one(prof, sources_idx=None, strict_evidence=True, require_source_text=
                 errors.append({'col': 65, 'rule': 'geo_range', 'msg': f'经纬度数值超界：纬度 {la}，经度 {lo}'})
 
     if v[56].strip():
-        for d in re.split(r'[;；]\s*', v[56].strip()):
+        for d in split_doi_list(v[56]):
             if d and not DOI_RE.match(d.strip()):
                 warnings.append({'col': 56, 'rule': 'doi_format', 'msg': f'DOI 格式可疑：{d}'})
 
@@ -603,7 +610,7 @@ def audit_one(prof, sources_idx=None, strict_evidence=True, require_source_text=
     if v[51].strip() and v[53].strip():
         n51 = len([x for x in v[51].splitlines() if x.strip()])
         n53 = len([x for x in v[53].split('；') if x.strip()])
-        n56 = len([x for x in re.split(r'[;；]', v[56]) if x.strip()]) if v[56].strip() else 0
+        n56 = len(split_doi_list(v[56])) if v[56].strip() else 0
         if n51 != n53 or (n56 and n51 != n56):
             warnings.append({'col': 51, 'rule': 'works_count_match', 'msg': f'代表作行数({n51})、发表年份条数({n53})、DOI条数({n56})不一致'})
 

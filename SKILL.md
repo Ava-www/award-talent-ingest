@@ -86,8 +86,9 @@ python3 "<SKILL_DIR>/scripts/verify_metrics.py" \
   - 若以上都不满足：脚本输出 `作者身份待核`（附近似候选供人工参考），**论文数 72、被引 73、代表作 51/53/56、合作网络 77–80 一律不自动填写**。手动给的 `oa_id`（`oa_id_hint`）同样必须通过完整姓名+完整机构/ORCID 交叉核验。
   - **ORCID 扫描归属（防从多人共用资料抢编号）**：从 `research_sources` 正文自动扫描 ORCID 时，只接受 ORCID 前方 120 字符局部窗口内同时出现目标姓氏与完整首名的候选，再过官方完整核名；若不同来源验证出 **≥2 个不同 ORCID** 都通过核名，判多人资料歧义，**一个都不自动采纳**并在 `notes` 说明，请人工核实唯一编号后显式填 `v[71]`（预填的 `v[71]` 同样过 MOD 11-2 与官方完整核名，核名通过后自动生成缓存证据）。
 - 联网正常且身份确认后，脚本会产出 ORCID 71、代表作 51/53/56、论文数 72、总被引 73、城市方向经纬度 65 以及合作指标 77–80（`--no-network` 可关掉网络指标省请求）。所有 API 接口原始 JSON 响应缓存在 **`api_cache/` 目录**（默认 `<metrics_result.json所在目录>/api_cache`，可用 `--cache-dir` 指定；**缓存文件名是去掉 `api_key` 后完整 URL 的 sha256 前 32 位**）。后续审计/导出请把 `--api-cache` 指向该目录（若与 `profile.json`/`sources.json` 同级会自动探测）：
-  - **77 累计合作者人数**：分页拉取该作者**全部论文**计算真正的生涯累计去重合作者（上限 10000 篇保护）；只有游标到底（`next_cursor` 耗尽）才填入 77，未拉全留空并在 `metrics_detail` 与 notes 记录部分统计，**绝不拿近期样本冒充累计**。审计时也必须能在 `api_cache` 找到完整游标分页链，否则报 `api_response_not_cached`。
-  - **78/79/80**：按 `publication_date:desc` 取最近 `--max-works`（默认 400）篇样本算国际合作比例、跨机构比例与网络密度（4 位小数），`quote` 写明样本起止发表日期、纳入论文数与查询日期。**机构信息缺失单独记录、不混入分母**：78 的分母只统计所有署名作者都带非空 `country_code` 的论文，缺国家信息的论文既不当作国际合作也不当作“非国际合作”拉低分子分母（剔除篇数记在 `metrics_detail.recent_sample_78_80.excluded_missing_country_papers_78`；若有效分母为 0 则 78 留空）；79 同理剔除机构信息不全的论文（`excluded_missing_institution_papers_79`）。研究分析成长过程时，**必须同时读取样本时间范围**（`metrics_detail.recent_sample_78_80.date_start/date_end` 或 quote）与全生涯口径区分使用。
+  - **77 累计合作者人数（全生涯口径）**：分页拉取该作者**全部作品**剔除 `paratext` 后计算生涯去重合作者（上限 10000 篇保护）；只有游标到底（`next_cursor` 耗尽）才填入 77，未拉全留空并在 `metrics_detail` 记录部分统计，**绝不拿近期样本冒充累计**。审计时也必须能在 `api_cache` 找到完整游标分页链，否则报 `api_response_not_cached`。
+  - **78/79 国际合作与跨机构合作比例（全生涯口径，v1.3.0 起与 77 同为全生涯非 paratext 口径）**：78 = 作品国家代码并集≥2 国的作品数 / 至少含 1 个可解析国家代码的作品数；79 = 作品根机构（`lineage[0]`）并集≥2 个的作品数 / 至少含 1 个可解析根机构的作品数（4 位小数）。**缺失信息单独记、不混入分母**：国家/机构缺失的作品剔除出分母（既不算合作也不算非合作），分别记在 `metrics_detail.career_78_79_detail.country_missing_works` 与 `inst_missing_works`；有效分母为 0 或游标未拉全一律留空。
+  - **80 合作网络密度（口径 A：窗口前 100 合作者子网密度，列名保留“合作网络密度”）**：窗口默认最近 10 个完整自然年（如 2026 年采集对应 `2016–2025`；可用 `density_window` 显式指定，写入 `metrics_detail.col80_window_list` 与 `evidence` 保证跨年审计复算同一窗口）。在窗口非 `paratext` 作品内排除本人与未解析 ID 的 `n:` 姓名项，按合作频次降序（平局按 ID 字典序）取前 100 合作者集合 S（节点数 N=len(S)），统计 S 内共同署名无向边数 E，密度 `d=E/[N(N-1)/2]`（4 位小数）。**`N<2`（分母为 0）或窗口样本未拉全（游标未到底且最早年份 > y0）一律留空**。另计算剔除作者数>50 超大合作组的敏感性密度存于 `metrics_detail.col80_density_detail`（参考用，不写入列 80）。`compute_network_metrics` 生成端与 `audit_fields.py` 审计端共用 `compute_network_stats_from_works` 纯函数，公式零漂移。
   - **获奖前五年合作指标（研究专用）**：自动按获奖年份 `v[18]` 往前推 5 个完整自然年（`[获奖年-5, 获奖年-1]`，严格不含获奖当年与获奖后）统计“窗口内合作者人数”和“重复合作者比例（合作≥2篇的合作者占比）”，连同窗口起止日期、纳入论文数、查询日期与完整性标记写入结果 JSON 的 **`metrics_detail.pre_award_5y`** 及 `notes`（不新增网站列，不破坏 96 列结构）。
 - 若运行环境 Python 禁联网：查看 `metrics_result.json` 的 `missing_urls_file`（`missing_urls.txt`）和 `cache_dir`。**清单里的 URL 已全部去掉 `api_key`**。用你自己的网页工具逐个访问这些 URL（不要自行加 Key 参数），把返回的 JSON 按 `sha256(line).json` 存进 `cache_dir`（`hashlib.sha256(line.encode('utf-8')).hexdigest()[:32]+'.json'`，其中 `line` 就是 `missing_urls.txt` 里该行 URL 原文，精确算法见 `qa-and-evidence-rules.md` 第 7 节），然后重新运行上面的命令（可加 `--offline` 加速）。完成后你同样会得到完整的 `merged_v` 和 `evidence`。
 
@@ -95,6 +96,16 @@ python3 "<SKILL_DIR>/scripts/verify_metrics.py" \
 - 以 `metrics_result.json` 的 `merged_v` 为基底，把第 2 步从正文中核实的检索字段（严格按 `fields.json` 对应列索引）填入对应位置，并给每个填入的非空检索字段写 `field_evidence[str(列索引)] = {"url": 来源URL, "quote": 该URL正文里的逐字原句}`（若后来人工核对或替换了代表作 `51`，把 `53`、`56` 同步更新并把 `field_evidence['51']` 更新为该论文的 DOI 链接证据）。
 - 把 `metrics_result.json` 里的 `evidence`（API 来源证据）合并进 `field_evidence`，并把 `metrics_result.json` 的 `metrics_detail`（含全生涯/样本口径元数据与 `pre_award_5y` 获奖前五年指标）与 `person_id` 保存到 `profile.json` 顶层同名字段（保留在 JSON 与导出索引中，供后续研究区分同人多次获奖与样本口径）。
 - 写好顶层 `id, prize, url（官方个人页）, home（个人主页）, img（头像URL）, notes（核查笔记与留空原因说明）`，保存到 `<person_dir>/profile.json`。**请把 `url`（官方得主页）抓到的真实正文一并存进公共 `sources.json`**（锚定列严格核对官方正文；若某页是反爬拦截页 403/空壳，换同奖官方新闻稿页或大学官方得主介绍页，别存空文本冒充官方正文）。
+
+#### 字段格式与原文证据门禁（必用 `scripts/field_gates.py`，细则见 `references/field-gates-and-indicators.md`）
+在往 `profile.json` 填入以下字段前，调用 `scripts/field_gates.py` 中的纯函数做门禁（先用 `python3 scripts/field_gates.py --self-test` 确认脚本完好）：
+- **入学年份 30/36/42**：只填有官方原文入学证据的（自传/官方访谈第一人称入学句、含本人姓氏主语的官方传记句、或大学官网 CV `Education` 明确就读区间 `YYYY–YYYY 学位` 的起点年），过 `validate_enrollment_year(col, yr, quote, grad_year, en_surname)`。**严禁毕业年减学制反推**；拦截亲属/父辈 `He went to college`（无本人主语佐证）与 `entered government service`（进入政府工作）等陷阱。自传多只写授位年少写入学年，低填写率正常，宁缺勿反推。
+- **其他重要奖项 23**：按 `国际大奖` / `国家级` / `校级荣誉` 三层标签写入 `国际大奖：奖名（年）`（普通名誉博士学位 honorary doctorate 默认不计入校级荣誉），用 `format_award_item_23` 保留原值追加。写入前用 `award_quote_is_self` 做本人归属门禁（防止自传里提到同行如 Atiyah 的菲尔兹/阿贝尔奖而错算给传主）。存量未加前缀格式不强行改写。
+- **大科学装置 61**：格式 `中文装置名（English）——本人与装置关系`，用 `format_facility_item` 强制校验关系非空且具体（如首席研究员、探测器研制关键贡献者、项目领导角色等），不能只写装置名。纯理论/数学/经济/CS 等不涉及装置者留空属正常学科属性。
+- **机构类型 59**：仅限 `大学`/`研究机构`/`企业`/`医院` 四词（按获奖时本人主职）。遇到企业+高校或医院+独立研究所主职并列歧义，先过 `institution_type_defer_check`，`defer=True` 则留空并列入待用户拍板清单，不默认填“大学”。
+- **工作地 63 与机构名称 58**：63 格式 `中文地名（English地名），国家中文`（`validate_workplace_63`）；58 及文本字段用 `clean_html_entities` 清洗 HTML 实体（如 `&eacute;`）。
+- **代表作 DOI 与 OpenAlex 提取**：从正文或作品列表提取 DOI 用 `field_gates.extract_dois`，兼容含括号 `<>` 的旧式 Crossref DOI（切勿用截断括号的正则造成 OpenAlex 404 而漏掉作者节点绑定）。
+- **ORCID 71 错号清理**：凡预填或搜到的 ORCID 须过 MOD 11-2 与官方 `personal-details` 完整首名核对（例如 `Simon Johnson` 被错绑到 `Seth Johnson` 时必须清空并改核本人节点）。若错号源自底表原 Excel 而修订清空后仍被回写，须同步清理缓存里的 `confirmed_orcid` 并检查展示端 `orig_orcid` 回退优先级（详见参考文档第 6 节）；绝不改用户原始 Excel 底表。
 
 ### 第 5 步：下载与校验头像
 ```bash

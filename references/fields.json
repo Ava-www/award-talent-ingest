@@ -251,7 +251,14 @@
     "geo_format": "北纬/南纬 XX.XXXX°，东经/西经 YY.YYYY°（四位小数，如“北纬 45.5088°，西经 73.5878°”，南半球写南纬，负经度写西经）",
     "orcid_format": "v[71] 只写纯 ORCID 号（如 0000-0002-4380-117X），不带 https://orcid.org/ 前缀；必须经过 ORCID 官方 personal-details 嵌套 family-name / given-names 核对姓名后才写入。",
     "write_path": "底表文件：网站/图灵奖扩展数据.json、网站/扩展奖项数据.json（老44人）、网站/新增人物底表.json（新增人物默认写这里）。直接写底表并用 upsert_base.py 触发 ext_reload 热重载，不写 本地修订.json，因此不会带“已修订”标签。",
-    "doi_column_hidden": "字段56（索引56，0基）“代表作DOI”在网页展示和默认Excel导出中隐藏；内部 JSON/底表仍保留96列索引，导出通用Excel默认隐藏该列，可用 --include-doi-col 打开。"
+    "doi_column_hidden": "字段56（索引56，0基）“代表作DOI”在网页展示和默认Excel导出中隐藏；内部 JSON/底表仍保留96列索引，导出通用Excel默认隐藏该列，可用 --include-doi-col 打开。",
+    "network_api_note": "77/78/79 统一为全生涯非 paratext 口径：77 全生涯去重合作者（游标分页拉全才填，审计按 api_cache 完整游标链复算）；78=作品国家并集>=2国的作品数/国家并集>=1的作品数、79=作品根机构并集>=2的作品数/根机构并集>=1的作品数，国家或机构缺失作品剔除出分母并单列在 metrics_detail.career_78_79_detail（country_missing_works / inst_missing_works），分母0或游标未拉全留空（4位小数）。80 为口径A窗口前100合作者子网密度：窗口默认最近10个完整自然年（如2016–2025，记录在 metrics_detail.col80_window_list 与 evidence.density_window），排除本人与未解析ID的 n: 姓名项，按频次前100（平局按ID字典序）取集合S，d=E/[N(N-1)/2]，N<2或窗口未拉全留空。另有剔除>50作者超大合作组的敏感性密度存于 metrics_detail.col80_density_detail。获奖前五年指标另存 metrics_detail.pre_award_5y。",
+    "enrollment_year_rule": "入学年份列 30/36/42 只填有官方原文入学证据的（本人第一人称入学句、本人姓氏主语传记句、或官方 CV Education 明确就读区间 YYYY–YYYY 学位 的起点年），过 field_gates.validate_enrollment_year 门禁；严禁毕业年减学制反推，防父辈/他人经历与 entered government service 误判。",
+    "award_23_tiers_rule": "其他重要奖项 23 增量按三层标签写：国际大奖：奖名（年）/ 国家级：… / 校级荣誉：…；追加不覆盖原文、用 field_gates.format_award_item_23；普通名誉博士学位默认不计入；写入前用 award_quote_is_self 核本人归属，防自传把同行奖项错算本人；存量历史格式保持原样。",
+    "facility_61_relation_rule": "大科学装置 61 格式：中文装置名（English）——本人与装置关系（具体角色如首席研究员/探测器研制/项目领导等，field_gates.format_facility_item 校验非空）；理论/数学/经济/CS 等不涉及装置留空属学科正常属性。",
+    "institution_type_59_rule": "机构类型 59 仅限 大学/研究机构/企业/医院 四词，按获奖时主职；跨类别主职歧义（企业+高校、医院+研究所并列）经 field_gates.institution_type_defer_check 判 defer 则留空转人工确认，不强行默认大学。",
+    "workplace_63_format": "工作地 63 格式：中文地名（English地名），国家中文（如“奥赛（Orsay），法国”），过 field_gates.validate_workplace_63；机构规范名称 58 与文本列写入前用 html.unescape 清洗 HTML 实体。",
+    "doi_extraction_rule": "从正文/作品列表提取 DOI 用 field_gates.extract_dois（兼容含括号与尖括号 Crossref 旧式 DOI，清理句末标点与多余右括号但保留内部括号与分号），防止截断括号导致 OpenAlex 404 与漏绑作者节点。"
   },
   "classification": {
     "api_auto_indices": [
