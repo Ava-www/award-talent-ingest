@@ -34,13 +34,15 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--input', required=True, help='人物 JSON：含 v(96列) 或 cn/en/prize/year/discipline/work_place/work_country/org，及可选 oa_id、sources')
     ap.add_argument('--output', help='结果 JSON 输出路径')
-    ap.add_argument('--sources', help='可选：来源正文 JSON 数组 [{url,label,status,text}]，用于扫描正文印出的 ORCID')
+    ap.add_argument('--sources', help='可选：来源正文 JSON 数组 [{url,label,status,text}]，用于在 ORCID 前紧邻姓名归属上下文中扫描并核对本人 ORCID（多候选歧义不自动采纳）')
     ap.add_argument('--api-key', default='', help='可选 OpenAlex API Key（不传则读环境变量 OPENALEX_API_KEY 或本地项目配置，无 Key 也可用公共接口）')
     ap.add_argument('--cache-dir', default='', help='API JSON 缓存目录（默认 <output所在目录>/api_cache 或 ./api_cache）')
     ap.add_argument('--offline', action='store_true', help='离线模式：不直连网络，只读缓存并把缺失 URL 写入 missing_urls.txt（供无联网 Python 的沙箱使用）')
     ap.add_argument('--no-network', action='store_true', help='跳过合作网络指标(77–80)计算以节省请求')
     ap.add_argument('--max-works', type=int, default=400, help='78–80 合作网络比例/密度指标采用的近期论文样本数（默认400；77累计合作者另按全生涯分页拉齐计算）')
     ap.add_argument('--known-dois', default='', help='可选：本人官方主页/官方自传列出的代表作 DOI（多个用英文分号或逗号分隔），用于与任职机构交叉确认 OpenAlex 本人节点')
+    ap.add_argument('--name-variants', default='', help='可选：有官方来源支撑的有据姓名变体全名（分号分隔，用于中间名/昵称署名核对；不允许只写首字母）')
+    ap.add_argument('--person-id', default='', help='可选：跨多次获奖稳定的人物标识（不传则优先用核名 ORCID，否则用英文全名+出生年生成）')
     args = ap.parse_args()
 
     out_path = Path(args.output) if args.output else None
@@ -70,7 +72,13 @@ def main():
     if isinstance(obj.get('known_dois'), list):
         known_dois.extend(str(x).strip() for x in obj['known_dois'] if str(x).strip())
 
-    r = mc.enrich(v, sources, oa_id_hint=str(obj.get('oa_id', '') or ''), network=not args.no_network, max_works=max(200, args.max_works), known_dois=known_dois)
+    name_variants = [x.strip() for x in re.split(r'[;；]', args.name_variants or '') if x.strip()]
+    if isinstance(obj.get('name_variants'), list):
+        name_variants.extend(str(x).strip() for x in obj['name_variants'] if str(x).strip())
+
+    r = mc.enrich(v, sources, oa_id_hint=str(obj.get('oa_id', '') or ''), network=not args.no_network,
+                  max_works=max(200, args.max_works), known_dois=known_dois,
+                  name_variants=name_variants, explicit_person_id=args.person_id or str(obj.get('person_id') or ''))
     found, notes, oa_id, evidence = r['found'], r['notes'], r['oa_id'], r['evidence']
     metrics_detail = r.get('metrics_detail') or {}
     merged = list(v)
@@ -79,7 +87,7 @@ def main():
 
     missing = mc.write_missing_urls(work_dir)
     result = dict(
-        ok=True, oa_id=oa_id, found=found, notes=notes, evidence=evidence, merged_v=merged,
+        ok=True, oa_id=oa_id, person_id=r.get('person_id', ''), found=found, notes=notes, evidence=evidence, merged_v=merged,
         metrics_detail=metrics_detail,
         placeholder_free=not any('没有查到' in x or '未查到' in x for x in merged),
         offline_mode=args.offline, missing_urls_count=len(missing),

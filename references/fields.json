@@ -305,8 +305,9 @@
       95
     ],
     "derived_indices_note": "50 学术年龄=获奖年份(18)-博士毕业年份(43)，公式派生，证据写公式来源字段；52 成果形成年份取代表性成果实际完成/提出年份（有据才填）；53 发表或公开年份与 51 顺序对应（；分隔）；56 代表作DOI 仅内部存储、网站与导出默认隐藏；65 城市经纬度只接受“北纬/南纬 XX.XXXX°，东经/西经 YY.YYYY°”格式；83 共同获奖人按官方并列名单写“中文名（英文全名）；...”，单独获奖写“无（单独获奖）”。",
-    "network_api_note": "77 累计合作者人数为全生涯分页拉齐后的去重非本人合作者数（未拉齐100%全量时留空，部分统计记于 metrics_detail，绝不拿近期样本冒充累计）；78 国际合作论文比例、79 跨机构合作论文比例、80 合作网络密度按 OpenAlex publication_date:desc 最近 max_works（默认400篇）样本计算（4位小数），证据 quote 写明样本起止发表日期、纳入论文数、作者总论文数、查询日期与公式；另按获奖前5个完整自然年（[获奖年-5, 获奖年-1]，不含获奖当年）计算合作者人数与重复合作者比例（合作>=2篇合作者占比），存于 metrics_detail.pre_award_5y 及 notes（不新增列，保持96列索引不变）。",
-    "strict_evidence_default_note": "正式审计与导出默认 strict_evidence=True 且 require_source_text=True：除 {0,1,2,17,18,20} 锚定列（以 profile.url 为来源）、50 公式派生列外，非 API 事实字段非空必须有 url+quote 且来源 URL 存在于 sources 正文缓存、quote 逐字包含于正文；另做学历线索/亲属称谓/年份值语义核对；API 自动列非空必须有 kind=api 证据，禁止手填无凭据数值。"
+    "network_api_note": "77 累计合作者人数为全生涯游标分页拉齐后的去重非本人合作者数（未拉全留空，审计要求 api_cache 中完整游标链复算一致）；78 国际合作论文比例、79 跨机构合作论文比例、80 合作网络密度按 OpenAlex publication_date:desc 最近 max_works（默认400篇）样本计算（4位小数）。78 分母只含全部署名作者均带非空 country_code 的论文，79 分母只含机构信息齐全的论文，缺国家/机构的论文单独记于 metrics_detail.recent_sample_78_80.excluded_missing_*，绝不直接当作无国际/跨机构合作；有效分母为0时对应列留空。分析成长过程须同读样本起止日期并与 pre_award_5y 区分。",
+    "strict_evidence_default_note": "默认严格审计：非空检索事实字段须绑定 {url, quote} 并在 --sources 缓存正文中逐字命中及通过学历/亲属/年份语义核对；锚定列 {0,1,2,17,18,20} 须由 profile.url 官方页缓存正文核对英文姓氏+完整首名、年份、奖族与学科（或绑定单独合规网页证据）；kind=\"api\" 仅限 11 个 API 白名单列，且必须能在 --api-cache 目录找到对应 URL 原始 JSON 并核对具体数值/作者署名/分页复算一致，非白名单列使用 kind=\"api\" 报 api_evidence_on_non_api_field。数值/身份矛盾在任何模式下都是 error。",
+    "person_id_note": "同一人多次获奖仍按事件生成独立编号 v[0]（年份-学科-中文姓名）并入库，不合并 v 结构；跨奖项稳定人物标识 person_id 存放于 profile.json 顶层、导出 JSON 顶层、Markdown 与 Excel「人物去重索引」工作表及 person_index.json。跨奖项统计人数按 person_id 去重。"
   },
   "locked_indices": [
     0,

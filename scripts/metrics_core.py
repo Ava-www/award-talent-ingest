@@ -15,6 +15,7 @@ import re
 import socket
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -53,9 +54,10 @@ US_STATES = {
 }
 
 GENERIC_ORG_WORDS = {
-    'group', 'sciences', 'college', 'labs', 'center', 'laboratory', 'research', 'centre', 'institute', 'faculty',
+    'group', 'college', 'labs', 'center', 'laboratory', 'research', 'centre', 'institute', 'faculty',
     'laboratories', 'academy', 'national', 'clare', 'hospital', 'school', 'foundation', 'council', 'international',
-    'lab', 'institution', 'university', 'department',
+    'lab', 'institution', 'university', 'universities', 'institutes', 'department', 'departments', 'departement',
+    'graduate', 'schools', 'the', 'and', 'for', 'des', 'les', 'une', 'und', 'der', 'die', 'das', 'della', 'dei',
 }
 
 _CACHE_DIR = None
@@ -219,32 +221,85 @@ def write_missing_urls(out_dir):
 
 
 def norm_name(t):
-    return re.sub(r'[^a-z0-9]', '', (t or '').lower())
+    s = unicodedata.normalize('NFKD', str(t or ''))
+    s = ''.join(ch for ch in s if not unicodedata.combining(ch))
+    return re.sub(r'[^a-z0-9]', '', s.lower())
 
 
 def clean_en_name(en):
     if not en:
         return ''
     s = re.sub(r'（[^）]*）', '', en).strip()
-    s = re.sub(r'\b(Jr\.?|III|IV|II|Sir|Prof\.?)\b', '', s, flags=re.I).strip()
+    s = re.sub(r'\b(Jr\.?|Sr\.?|III|IV|II|Sir|Prof\.?|Dr\.?)\b', '', s, flags=re.I).strip()
     return re.sub(r'\s+', ' ', s)
 
 
+def en_alpha_tokens(en):
+    s = unicodedata.normalize('NFKD', clean_en_name(en))
+    s = ''.join(ch for ch in s if not unicodedata.combining(ch)).lower()
+    return [t for t in re.split(r'[^a-z]+', s) if t]
+
+
+def split_person_name(en):
+    """返回 (given_tokens 列表, family_token)——最后一个纯字母词作姓，其余作名（含中间名，均小写去重音）。"""
+    toks = en_alpha_tokens(en)
+    if len(toks) < 2:
+        return [], (toks[0] if toks else '')
+    return toks[:-1], toks[-1]
+
+
 def name_parts(en):
-    s = clean_en_name(en)
-    parts = [p for p in s.split() if len(re.sub(r'[^A-Za-z]', '', p)) >= 2]
-    if not parts:
-        return '', ''
-    return parts[0], parts[-1]
+    given, fam = split_person_name(en)
+    return (given[0] if given else ''), fam
 
 
-def given_ok(display_name, en):
-    first, last = name_parts(en)
-    if not last or norm_name(last) not in norm_name(display_name):
+def family_matches_source(family_from_source, en):
+    """核对来源 family-name 与目标姓名尾部 1~4 个词组成的复合姓是否一致（支持 de la / van der 复合姓）。"""
+    toks = en_alpha_tokens(en)
+    fam_norm = norm_name(family_from_source)
+    if not fam_norm or len(toks) < 2:
         return False
-    dn = norm_name(display_name)
-    f = norm_name(first)
-    return bool(f) and (f in dn or (f[0] in dn))
+    for k in range(1, min(5, len(toks))):
+        tail = ''.join(toks[-k:])
+        if norm_name(tail) == fam_norm:
+            return True
+    return False
+
+
+def given_match_status(source_given, target_en, name_variants=None):
+    """严格完整名字核对，返回 'match' / 'initial_or_incomplete' / 'mismatch'：
+    - 自动匹配只接受双方都有完整首名（长度>=2）且首名一致，或首名命中显式提供的 name_variants（有来源的姓名变体）；
+    - 任一方只有首字母缩写（如 R. Robson / G. E. Hinton）一律返回 'initial_or_incomplete'，不自动通过、转人工核验；
+    - Robert 与 Richard 首字母虽同为 r 但完整首名不同，明确判 'mismatch'。
+    """
+    tgt_given_toks, _ = split_person_name(target_en)
+    src_toks = en_alpha_tokens(source_given or '')
+    src_full = [t for t in src_toks if len(t) >= 2]
+    tgt_full = [t for t in tgt_given_toks if len(t) >= 2]
+    if not src_full or not tgt_full:
+        return 'initial_or_incomplete'
+    if src_full[0] == tgt_full[0]:
+        return 'match'
+    _, tgt_last = split_person_name(target_en)
+    for var in (name_variants or []):
+        vg, vlast = split_person_name(var)
+        vf = [t for t in vg if len(t) >= 2]
+        if vf and vlast == tgt_last and vf[0] == src_full[0]:
+            return 'match'
+    # 目标名本身是多首名组合（如 John Michael Smith）时，若来源用中间名 Michael 且显式列在变体里才接受；默认仅认第一首名
+    return 'mismatch'
+
+
+def given_ok(display_name, en, name_variants=None):
+    """OpenAlex display_name 与目标英文名匹配：姓氏须作为独立词精确相等，首名须为完整词相等（或显式变体），缩写不自动放行。"""
+    dt = en_alpha_tokens(display_name)
+    gt, last = split_person_name(en)
+    if not last or last not in dt:
+        return False
+    # 取姓氏最后一次出现位置之前的 token 作为 display_name 的 given 部分
+    si = max(i for i, t in enumerate(dt) if t == last)
+    src_given_str = ' '.join(dt[:si])
+    return given_match_status(src_given_str, en, name_variants=name_variants) == 'match'
 
 
 def extract_orcids_from_text(text):
@@ -267,20 +322,13 @@ def orcid_personal(oid):
     return dict(oid=oid, family=fam, given=giv)
 
 
-def orcid_matches(oid, en):
+def orcid_matches(oid, en, name_variants=None):
+    """ORCID 官方 personal-details 严格核名：复合姓核对 + 完整首名核对（Robert/Richard 拦截；缩写转人工待核）。"""
     try:
         info = orcid_personal(oid)
         if not info or not info['family']:
             return ''
-        first, last = name_parts(en)
-        fam_norm = norm_name(info['family'])
-        last_norm = norm_name(last)
-        if last_norm and (last_norm in fam_norm or (fam_norm in last_norm and len(fam_norm) >= 4)):
-            if info['given']:
-                given_n = norm_name(info['given'])
-                first_n = norm_name(first)
-                if first_n and given_n and first_n[0] != given_n[0]:
-                    return ''
+        if family_matches_source(info['family'], en) and given_match_status(info['given'], en, name_variants=name_variants) == 'match':
             return info['oid']
     except Exception:
         return ''
@@ -322,21 +370,82 @@ def _oa_inst_context(a):
 
 
 def _org_tokens_from(text):
-    return [w for w in re.findall(r'[A-Za-z]{4,}', text or '') if w.lower() not in GENERIC_ORG_WORDS]
+    """机构辨识 token：长度>=3 的字母词并剔除纯机构结构通用词（保留地域与校区专名参与重合率计算）。"""
+    s = unicodedata.normalize('NFKD', text or '')
+    s = ''.join(ch for ch in s if not unicodedata.combining(ch)).lower()
+    return [w for w in re.findall(r'[a-z]{3,}', s) if w not in GENERIC_ORG_WORDS]
 
 
-def _author_aff_hit(a, org_tokens):
-    last_insts, hist_insts, _ = _oa_inst_context(a)
-    all_inst_norm = norm_name(' '.join(last_insts + hist_insts))
-    return sum(1 for w in dict.fromkeys(org_tokens) if norm_name(w) in all_inst_norm)
+def institution_jaccard(target_org, inst_name):
+    """单个机构名称与目标机构名的非通用词 Jaccard 重合度：区分 UC Berkeley 与 UC San Diego、Columbia 与 British Columbia。"""
+    t = set(_org_tokens_from(target_org))
+    c = set(_org_tokens_from(inst_name))
+    if not t or not c:
+        return 0.0
+    return len(t & c) / len(t | c)
 
 
-def _authorship_byline_hit(auth_entry, org_tokens):
-    """单篇论文署名单位（institutions / raw_affiliation_strings）与目标机构关键词匹配——最贴近“该时期任职经历”。"""
+def _inst_match_one(target_org, inst_names, raws):
+    """在单个署名单位上下文（结构化 institutions 或单条 raw 单位串）上判断是否机构相符，返回 (是否相符, 得分)：
+    - 结构化 OpenAlex 机构节点：非通用词 Jaccard >= 0.6（防 California、Columbia 泛词凑分）；
+    - raw 署名串：若目标机构规范串（如 tsinghuauniversity）完整出现在 raw 串中，或 token Jaccard >= 0.75 则相符。
+    """
+    target_norm = norm_name(target_org)
+    best_score = 0.0
+    for nm in (inst_names or []):
+        if nm:
+            best_score = max(best_score, institution_jaccard(target_org, nm))
+    if best_score >= 0.6:
+        return True, round(best_score, 4)
+    for rw in (raws or []):
+        if not rw:
+            continue
+        if len(target_norm) >= 8 and target_norm in norm_name(rw):
+            return True, 1.0
+        rj = institution_jaccard(target_org, rw)
+        if rj >= 0.75:
+            return True, max(best_score, round(rj, 4))
+        best_score = max(best_score, rj)
+    return False, round(best_score, 4)
+
+
+def _author_aff_hit(a, target_org):
+    """作者节点或单篇 authorship 与目标机构的最高机构相符得分（按单个机构上下文算 Jaccard/完整短语，不跨机构拼词）。
+    兼容 author 节点（last_known_institutions / affiliations）与 authorship 对象（institutions / raw_affiliation_strings）。"""
+    if not target_org or not str(target_org).strip():
+        return 0.0
+    names, raws = [], []
+    for key in ('last_known_institutions', 'institutions'):
+        for i in (a.get(key) or []):
+            if isinstance(i, dict) and i.get('display_name'):
+                names.append(i['display_name'])
+    for af in (a.get('affiliations') or []):
+        if isinstance(af, dict):
+            if af.get('display_name'):
+                names.append(af['display_name'])
+            rs = af.get('raw_affiliation_strings')
+            if isinstance(rs, list):
+                raws.extend(str(x) for x in rs if x)
+            elif af.get('raw_affiliation_string'):
+                raws.append(str(af['raw_affiliation_string']))
+    rs_top = a.get('raw_affiliation_strings')
+    if isinstance(rs_top, list):
+        raws.extend(str(x) for x in rs_top if x)
+    elif a.get('raw_affiliation_string'):
+        raws.append(str(a['raw_affiliation_string']))
+    _, score = _inst_match_one(target_org, names, raws)
+    return round(score, 4)
+
+
+def _authorship_byline_hit(auth_entry, target_org):
+    """单篇论文署名单位与目标机构匹配（结构化 Jaccard>=0.6 或 raw 串完整机构短语包含），返回 (是否相符, 得分)。"""
+    if not target_org or not str(target_org).strip():
+        return False, 0.0
     inst_names = [i.get('display_name', '') for i in (auth_entry.get('institutions') or []) if isinstance(i, dict)]
-    raws = auth_entry.get('raw_affiliation_strings') or []
-    blob = norm_name(' '.join(inst_names + raws))
-    return sum(1 for w in dict.fromkeys(org_tokens) if norm_name(w) in blob)
+    raws = list(auth_entry.get('raw_affiliation_strings') or [])
+    if auth_entry.get('raw_affiliation_string'):
+        raws.append(str(auth_entry['raw_affiliation_string']))
+    return _inst_match_one(target_org, inst_names, raws)
 
 
 def _summarize_candidate(a):
@@ -346,27 +455,29 @@ def _summarize_candidate(a):
     return f"{aid}（{a.get('display_name', '')}，机构：{'/'.join(last_insts[:2]) or '未标'}，论文数{a.get('works_count', 0)}，ORCID:{oid or '无'}）"
 
 
-def find_openalex_author(v, verified_orcid='', known_dois=None):
-    """严格身份确认（不再靠“名字+国家+发文量”打分自动选人；works_count 只用于候选展示排序）：
-    自动确认仅限两条硬路径之一：
-      A. 已通过 ORCID 官方 personal-details 核名的 ORCID，且 OpenAlex authors/orcid 节点存在、姓名一致且 ORCID 无冲突；
-      B. 已知代表作 DOI（来自官方传记/用户核实或 v[56] 既有 DOI）在 OpenAlex 单篇记录中确有该作者署名，
-         且该篇署名单位或其 OpenAlex 历史/现职机构与目标机构相符（或该节点 ORCID 经官方核名一致）。
-    其余情况一律返回 (None, ...)，由上层标记“作者身份待核”并附候选清单供人工选择，绝不自动把指标写到陌生人名下。
+def find_openalex_author(v, verified_orcid='', known_dois=None, name_variants=None):
+    """严格身份确认（不靠发文量凑分，也不用不完整机构词匹配）：
+    A. 已通过 ORCID 官方 personal-details 完整姓名核名的 ORCID → 匹配 OpenAlex 节点且 display_name 完整姓名一致、ORCID 不冲突；
+    B. 已知代表作 DOI 单篇署名作者（display_name 完整姓名匹配）+（节点 ORCID 官方完整核名一致 或 机构 Jaccard/完整机构短语相符），
+       且跨全部候选论文扫描后**仅有一个**不同 OpenAlex 作者节点符合——若出现多个候选节点同时符合，判歧义转人工待核，不取第一个。
     返回 (author_dict_or_None, how_str, pending_note_or_empty)。
     """
     en = clean_en_name(v[2])
+    org = v[21] or ''
     if verified_orcid:
         oa = oa_author_by_orcid(verified_orcid)
-        if oa and given_ok(oa.get('display_name', ''), en):
+        if oa and given_ok(oa.get('display_name', ''), en, name_variants=name_variants):
             node_oid = ((oa.get('ids') or {}).get('orcid') or '').replace('https://orcid.org/', '').lower()
             if node_oid and node_oid != verified_orcid.lower():
                 return None, '', f'OpenAlex 节点 ORCID({node_oid}) 与已核名 ORCID({verified_orcid}) 冲突，已拒绝合并，作者身份待核。'
-            return oa, f'ORCID {verified_orcid} 经官方核名且精确匹配 OpenAlex 节点', ''
+            return oa, f'ORCID {verified_orcid} 经官方完整核名且精确匹配 OpenAlex 节点', ''
+        if oa and not given_ok(oa.get('display_name', ''), en, name_variants=name_variants):
+            return None, '', (f'ORCID({verified_orcid}) 在 OpenAlex 节点上的署名姓名({oa.get("display_name", "")})与目标英文全名({en})的完整首名不一致或为缩写，'
+                              f'已拒绝自动采纳并标“作者身份待核”。')
 
-    org_tokens = _org_tokens_from(v[21] or '')
     dois_to_try = list(dict.fromkeys([d.strip() for d in (known_dois or []) if d and d.strip()]))[:6]
-    confirmed_by_doi = None
+    confirmed_by_aid = {}
+    seen_aids_fetched = {}
     for doi in dois_to_try:
         enc = urllib.parse.quote(doi, safe='/:()')
         try:
@@ -376,24 +487,34 @@ def find_openalex_author(v, verified_orcid='', known_dois=None):
         for auth_entry in (one.get('authorships') or []):
             author_info = auth_entry.get('author') or {}
             aid_full = author_info.get('id') or ''
-            if not aid_full or not given_ok(author_info.get('display_name', ''), en):
+            if not aid_full or not given_ok(author_info.get('display_name', ''), en, name_variants=name_variants):
                 continue
-            cand = oa_author_by_id(aid_full)
-            if not cand or not given_ok(cand.get('display_name', ''), en):
+            aid_short = aid_full.rstrip('/').split('/')[-1]
+            cand = seen_aids_fetched.get(aid_short) or oa_author_by_id(aid_full)
+            if cand:
+                seen_aids_fetched[aid_short] = cand
+            if not cand or not given_ok(cand.get('display_name', ''), en, name_variants=name_variants):
                 continue
-            # 交叉证据1：该节点 ORCID 经官方 personal-details 核名一致
+            # 交叉证据1：该节点 ORCID 经官方 personal-details 完整核名一致
             cand_oid = ((cand.get('ids') or {}).get('orcid') or '').replace('https://orcid.org/', '')
-            orcid_cross_ok = bool(cand_oid and orcid_matches(cand_oid, en))
-            # 交叉证据2：机构相符（优先看该篇论文的署名单位，再看历史/现职机构）
-            aff_hit = _author_aff_hit(cand, org_tokens)
-            byline_hit = _authorship_byline_hit(auth_entry, org_tokens)
-            if orcid_cross_ok or (org_tokens and (aff_hit >= 1 or byline_hit >= 1)):
-                why = ('已知代表作DOI核实本人署名+ORCID交叉核名一致' if orcid_cross_ok
-                       else f'已知代表作DOI核实本人署名（{doi}）+署名/历史机构相符（命中机构词 {aff_hit or byline_hit} 个）')
-                confirmed_by_doi = (cand, why)
-                break
-        if confirmed_by_doi:
-            return confirmed_by_doi[0], confirmed_by_doi[1], ''
+            orcid_cross_ok = bool(cand_oid and orcid_matches(cand_oid, en, name_variants=name_variants))
+            # 交叉证据2：机构完整身份相符（非单个泛机构/地域词命中）
+            aff_score = _author_aff_hit(cand, org)
+            byline_ok, byline_score = _authorship_byline_hit(auth_entry, org)
+            aff_ok = aff_score >= 0.6
+            if orcid_cross_ok or aff_ok or byline_ok:
+                why = ('已知代表作DOI核实本人署名+ORCID交叉完整核名一致' if orcid_cross_ok
+                       else f'已知代表作DOI核实本人署名（{doi}）+完整机构身份相符（机构重合度 {max(aff_score, byline_score):.2f}）')
+                if aid_short not in confirmed_by_aid:
+                    confirmed_by_aid[aid_short] = (cand, why)
+
+    if len(confirmed_by_aid) == 1:
+        one_cand, one_why = next(iter(confirmed_by_aid.values()))
+        return one_cand, one_why, ''
+    if len(confirmed_by_aid) > 1:
+        amb_list = ' | '.join(_summarize_candidate(v2[0]) for v2 in list(confirmed_by_aid.values())[:4])
+        return None, '', (f'作者身份待核（多候选歧义）：已知代表作 DOI 匹配到 {len(confirmed_by_aid)} 个不同的 OpenAlex 作者节点均满足姓名与机构/ORCID条件，'
+                          f'为避免误选“第一个出现的人”，已拒绝自动合并任何指标。候选：{amb_list}。请补充官方核名 ORCID 后重跑。')
 
     # 未能硬确认：只检索并展示候选供人工核对，绝不自动选中
     first, last = name_parts(en)
@@ -404,17 +525,17 @@ def find_openalex_author(v, verified_orcid='', known_dois=None):
         res = oa_get('authors', {'search': en, 'per-page': 8})
         pool = []
         for a in res.get('results') or []:
-            if given_ok(a.get('display_name', ''), en):
-                pool.append((_author_aff_hit(a, org_tokens), a.get('works_count') or 0, a))
+            if given_ok(a.get('display_name', ''), en, name_variants=name_variants):
+                pool.append((_author_aff_hit(a, org), a.get('works_count') or 0, a))
         pool.sort(key=lambda x: (-x[0], -x[1]))
         tops = [_summarize_candidate(x[2]) for x in pool[:3]]
         if tops:
             cands_preview = '；近似姓名候选（仅参考，未自动采纳）：' + ' | '.join(tops)
     except Exception:
         pass
-    pending = (f'作者身份待核：未提供经核名的 ORCID，也未能用已知代表作 DOI+相符机构（或 ORCID）交叉确认本人 OpenAlex 节点，'
+    pending = (f'作者身份待核：未提供经完整核名的 ORCID，也未能用已知代表作 DOI+完整机构身份（或 ORCID）唯一确认本人 OpenAlex 节点，'
                f'为避免同名误合并，论文数/被引/代表作/合作网络指标一律未自动填写。{cands_preview} '
-               f'处理建议：补充官方主页/ORCID 核名后的 v[71]（ORCID）或官方传记/得主页列出的代表作 DOI（--known-dois）后重跑。')
+               f'处理建议：补充官方主页/ORCID 完整核名后的 v[71]（ORCID）或官方传记/得主页列出的代表作 DOI（--known-dois）及有据姓名变体（name_variants）后重跑。')
     return None, '', pending
 
 
@@ -444,6 +565,7 @@ def representative_works(oa_author, en, n=3):
         if len(chosen) >= n:
             break
         encoded = urllib.parse.quote(doi, safe='/:()')
+        oa_work_url = 'https://api.openalex.org/works/https://doi.org/' + encoded
         try:
             one = oa_get('works/https://doi.org/' + encoded)
         except Exception:
@@ -456,7 +578,7 @@ def representative_works(oa_author, en, n=3):
         yr = one.get('publication_year') or w.get('publication_year') or ''
         t = (one.get('type') or '').lower()
         wt = '综述论文' if t == 'review' else ('图书专著' if t == 'book' else ('图书章节' if t == 'book-chapter' else ('会议论文' if t == 'proceedings-article' else '研究论文')))
-        chosen.append(dict(title=title, year=str(yr), doi=doi, cited=cited, venue=venue, wtype=wt))
+        chosen.append(dict(title=title, year=str(yr), doi=doi, cited=cited, venue=venue, wtype=wt, openalex_url=oa_work_url))
     return chosen
 
 
@@ -485,13 +607,13 @@ def extract_city_and_state(place_text):
     return city, US_STATES.get(state_code, '')
 
 
-def geocode_place(place_text, country=''):
-    """Open-Meteo 地理编码 + 国家代码（ISO-2）及美国州全名校验；最多3次重试；输出带东南西北方向格式。"""
+def geocode_place_with_url(place_text, country=''):
+    """返回 (方向经纬度字符串, 实际请求的干净URL)，供 API 证据直接索引 api_cache 中的真实 JSON。"""
     if not place_text or not place_text.strip():
-        return ''
+        return '', ''
     city, state_full = extract_city_and_state(place_text)
     if len(city) < 2:
-        return ''
+        return '', ''
     country_iso = next((iso for k, iso in COUNTRY_ISO.items() if k in (country or '') or k in (place_text or '')), '')
     params = {'name': city, 'count': 20, 'format': 'json',
               'language': ('zh' if re.search(r'[一-鿿]', city) else 'en')}
@@ -502,7 +624,7 @@ def geocode_place(place_text, country=''):
         j = get_json(u, timeout=15, retries=3)
         results = j.get('results') or []
     except Exception:
-        return ''
+        return '', ''
     for r in results:
         if country_iso and r.get('country_code') != country_iso:
             continue
@@ -514,37 +636,167 @@ def geocode_place(place_text, country=''):
         cn = city.lower().replace('-', ' ')
         if rn != cn and norm_name(rn) != norm_name(cn):
             continue
-        return format_geo_directions(r['latitude'], r['longitude'])
-    return ''
+        return format_geo_directions(r['latitude'], r['longitude']), u
+    return '', ''
+
+
+def geocode_place(place_text, country=''):
+    """Open-Meteo 地理编码 + 国家代码（ISO-2）及美国州全名校验；输出带东南西北方向格式。"""
+    return geocode_place_with_url(place_text, country)[0]
+
+
+def compute_person_id(v, explicit_person_id=''):
+    """跨多次获奖稳定关联同一人物的标识（不改动 96 列 v 索引，存于导出 JSON 顶层及 Excel 人物去重索引）：
+    优先调用方显式指定 person_id；其次用已核 ORCID（全球唯一、跨译名与跨奖项稳定）；再退化为去重音英文全名+出生年确定性键并标 :B? 提醒。
+    """
+    if explicit_person_id and str(explicit_person_id).strip():
+        return str(explicit_person_id).strip()
+    oid = (v[71] or '').strip() if len(v) > 71 else ''
+    if oid:
+        return 'ORCID:' + oid
+    en_norm = norm_name(v[2] or '') if len(v) > 2 else ''
+    by = (v[3] or '').strip() if len(v) > 3 else ''
+    if en_norm:
+        return 'NAME:' + en_norm + (':B' + by if by else ':B?')
+    cn_norm = norm_name(v[1] or '') if len(v) > 1 else ''
+    return 'NAME_ZH:' + (cn_norm or 'unknown')
+
+
+def works_query_params(self_oa_id, cursor='*'):
+    return {'filter': f'author.id:{self_oa_id}', 'sort': 'publication_date:desc', 'per-page': 200, 'cursor': cursor}
+
+
+def works_query_url(self_oa_id, cursor='*'):
+    return 'https://api.openalex.org/works?' + urllib.parse.urlencode(works_query_params(self_oa_id, cursor))
+
+
+def compute_network_stats_from_works(all_works, self_oa_id, max_works=400, fetched_complete=False, total_count=0, today=''):
+    """纯计算合作网络统计（不联网）：生成端 compute_network_metrics 与审计端缓存复算共用同一函数，保证公式零漂移。
+    - 77：仅 fetched_complete=True 时给全生涯去重合作者数；
+    - 78 国际合作比例：分母只纳入“全部署名作者均有机构国家代码”的论文（n78），机构国家缺失论文绝不计入非国际合作，单列缺失篇数；
+    - 79 跨机构比例：分母只纳入“全部署名作者均有机构信息”的论文（n79），机构缺失论文单列篇数；
+    - 80 合作网络密度：样本共现子网（高频至多300节点）。
+    """
+    self_oa_id = str(self_oa_id or '').rstrip('/').split('/')[-1]
+    today = today or datetime.date.today().isoformat()
+    all_works = list(all_works or [])
+
+    def work_coauthors(w):
+        out = []
+        for a in (w.get('authorships') or []):
+            aid_short = str(((a.get('author') or {}).get('id')) or '').rstrip('/').split('/')[-1]
+            if aid_short and aid_short != self_oa_id:
+                out.append(aid_short)
+        return sorted(set(out))
+
+    full_coauthor_set = set()
+    for w in all_works:
+        full_coauthor_set.update(work_coauthors(w))
+
+    sample_works = all_works[:max_works]
+    n_w = len(sample_works)
+    dates = sorted(d for d in ((w.get('publication_date') or '')[:10] for w in sample_works) if len(d) == 10)
+    sample_start = dates[0] if dates else ''
+    sample_end = dates[-1] if dates else ''
+
+    coauthors_sample = set()
+    n78 = n79 = intl = multi_inst = 0
+    freq = {}
+    pairs = set()
+    pair_map = {}
+    for w in sample_works:
+        aus = [a for a in (w.get('authorships') or []) if isinstance(a, dict)]
+        a_ids = work_coauthors(w)
+        inst_ids = set()
+        countries = set()
+        paper_country_complete = (len(aus) > 0)
+        paper_inst_complete = (len(aus) > 0)
+        for a in aus:
+            insts = [i for i in (a.get('institutions') or []) if isinstance(i, dict)]
+            raws = [r for r in (a.get('raw_affiliation_strings') or []) if r and str(r).strip()]
+            a_countries = [inst.get('country_code') for inst in insts if inst.get('country_code')]
+            if not a_countries:
+                paper_country_complete = False
+            if not insts and not raws:
+                paper_inst_complete = False
+            for inst in insts:
+                iid = inst.get('id')
+                cc = inst.get('country_code')
+                if iid:
+                    inst_ids.add(iid)
+                if cc:
+                    countries.add(cc)
+        for cid in a_ids:
+            coauthors_sample.add(cid)
+            freq[cid] = freq.get(cid, 0) + 1
+        if paper_country_complete:
+            n78 += 1
+            if len(countries) >= 2:
+                intl += 1
+        if paper_inst_complete:
+            n79 += 1
+            if len(inst_ids) >= 2:
+                multi_inst += 1
+        pair_map[w.get('id', str(len(pair_map)))] = a_ids
+
+    top_nodes = [k for k, _ in sorted(freq.items(), key=lambda kv: (-kv[1], kv[0]))[:300]]
+    n_nodes = len(top_nodes)
+    node_set = set(top_nodes)
+    for ids_list in pair_map.values():
+        pids = [x for x in ids_list if x in node_set]
+        for i in range(len(pids)):
+            for j in range(i + 1, len(pids)):
+                pairs.add((pids[i], pids[j]))
+    edges = len(pairs)
+    density = (2.0 * edges / (n_nodes * (n_nodes - 1))) if n_nodes >= 2 else 0.0
+
+    missing_c = n_w - n78
+    missing_i = n_w - n79
+    values = {'80': f'{density:.4f}'}
+    if n78 > 0:
+        values['78'] = f'{intl / n78:.4f}'
+    if n79 > 0:
+        values['79'] = f'{multi_inst / n79:.4f}'
+    if fetched_complete:
+        values['77'] = str(len(full_coauthor_set))
+
+    sample_meta_str = f'样本按 publication_date:desc 取最近 {n_w} 篇（非全生涯均值），样本发表日期范围 {sample_start} 至 {sample_end}，作者论文总数 {total_count}，查询日期 {today}'
+    quotes = {
+        '78': (f'OpenAlex {self_oa_id}：{sample_meta_str}；参与机构覆盖>=2个国家的国际合作论文 {intl} 篇，分母仅取机构国家信息完整论文 {n78} 篇'
+               f'（另 {missing_c} 篇因署名机构国家信息缺失未计入分母、不计为无国际合作），比例={intl}/{n78}={values.get("78", "")}' if n78 > 0 else ''),
+        '79': (f'OpenAlex {self_oa_id}：{sample_meta_str}；署名机构数>=2个的跨机构合作论文 {multi_inst} 篇，分母仅取机构信息完整论文 {n79} 篇'
+               f'（另 {missing_i} 篇因机构信息缺失未计入分母），比例={multi_inst}/{n79}={values.get("79", "")}' if n79 > 0 else ''),
+        '80': f'OpenAlex {self_oa_id}：{sample_meta_str}；取样本内最高频至多300位合作者（本样本实际 {n_nodes} 位）构成共现子网，无向边数={edges}，网络密度=2E/[N(N-1)]={density:.4f}',
+        '77': '',
+    }
+    sample_detail = {
+        'sample_size_papers': n_w, 'date_start': sample_start, 'date_end': sample_end,
+        'max_works_cap': max_works,
+        'distinct_coauthors_in_sample': len(coauthors_sample),
+        'denominator_papers_78': n78, 'excluded_missing_country_papers_78': missing_c, 'international_papers': intl,
+        'denominator_papers_79': n79, 'excluded_missing_institution_papers_79': missing_i, 'multi_institution_papers': multi_inst,
+        'network_top_nodes_cap': 300, 'network_actual_nodes': n_nodes, 'network_edges': edges,
+        'note': '78/79/80 为近期论文样本指标（非全生涯均值，分析成长过程须结合样本起止发表日期 date_start~date_end）；78/79 分母已剔除机构/国家信息缺失论文并单列缺失篇数。77 仅在 career_coauthor_cumulative_complete=True 时为全生涯累计值。',
+    }
+    return {'values': values, 'quotes': quotes, 'sample_meta_str': sample_meta_str, 'sample_detail': sample_detail, 'full_coauthor_set_size': len(full_coauthor_set)}
 
 
 def compute_network_metrics(oa_author, self_oa_id, max_works=400, award_year='', max_cumulative_works=10000):
-    """合作网络指标口径严格区分（列名遵循网站固定96列模板，不改列名）：
-    - 77 累计合作者人数：游标分页拉取该作者**全部**论文统计去重非本人合作者（硬上限 max_cumulative_works 篇）。
-      只有当确实拉齐全部论文（fetched >= total_count 或无下一页游标）时才填入 77，保证“累计”名副其实；
-      若极端高产作者超出上限未拉全，77 留空并在 notes/metrics_detail 如实记录部分样本统计，绝不拿近期样本冒充累计。
-    - 78 国际合作论文比例、79 跨机构合作论文比例、80 合作网络密度：按 publication_date:desc 取最近 max_works 篇样本计算（4位小数）。
-      所有 quote 明确写明样本起止日期、纳入论文数、作者总论文数、查询日期与公式，绝不冒充全生涯普查比例。
-    - 另算“获奖前五年”指标（award_year 往前推 5 个完整自然年，严格不含获奖当年与获奖后）：
-      合作者人数、重复合作者比例（窗口内合作>=2篇的合作者数/窗口去重合作者总数），连同窗口起止日期、纳入论文数、
-      查询日期与完整性标记存入返回的 metrics_detail，并由上层写入 notes（不新增网站列，不破坏96列索引）。
-    """
+    """拉取全量分页后调用纯函数 compute_network_stats_from_works 计算（与审计缓存复算共用同一实现）。"""
     self_oa_id = str(self_oa_id or '').rstrip('/').split('/')[-1]
     today = datetime.date.today().isoformat()
-    first_res = oa_get('works', {'filter': f'author.id:{self_oa_id}', 'sort': 'publication_date:desc', 'per-page': 200, 'cursor': '*'})
+    first_res = oa_get('works', works_query_params(self_oa_id, '*'))
     total_count = int((first_res.get('meta') or {}).get('count') or 0)
     pages = [first_res]
     cursor = first_res.get('meta', {}).get('next_cursor')
     seen_cursors = set()
 
-    # 拉全量（用于77全生涯累计与获奖前五年窗口）：只认游标耗尽（next_cursor 为空）才算拉到底，
-    # 避免仅凭 meta.count 提前截停；上限 max_cumulative_works 保护极端接口成本
     while cursor and cursor not in seen_cursors:
         fetched_so_far = sum(len(p.get('results') or []) for p in pages)
         if fetched_so_far >= max_cumulative_works:
             break
         seen_cursors.add(cursor)
-        p = oa_get('works', {'filter': f'author.id:{self_oa_id}', 'sort': 'publication_date:desc', 'per-page': 200, 'cursor': cursor})
+        p = oa_get('works', works_query_params(self_oa_id, cursor))
         pages.append(p)
         cursor = p.get('meta', {}).get('next_cursor')
         if not (p.get('results') or []):
@@ -559,113 +811,44 @@ def compute_network_metrics(oa_author, self_oa_id, max_works=400, award_year='',
         return {}
 
     fetched_complete = not cursor
-
-    def work_coauthors(w):
-        out = []
-        for a in (w.get('authorships') or []):
-            aid_short = str(((a.get('author') or {}).get('id')) or '').rstrip('/').split('/')[-1]
-            if aid_short and aid_short != self_oa_id:
-                out.append(aid_short)
-        return sorted(set(out))
-
-    # 77：全生涯去重合作者（仅当全量拉齐时填列）
-    full_coauthor_set = set()
-    for w in all_works:
-        full_coauthor_set.update(work_coauthors(w))
-
-    # 78–80：最近 max_works 篇样本
-    sample_works = all_works[:max_works]
-    n_w = len(sample_works)
-    dates = sorted(d for d in ((w.get('publication_date') or '')[:10] for w in sample_works) if len(d) == 10)
-    sample_start = dates[0] if dates else ''
-    sample_end = dates[-1] if dates else ''
-
-    coauthors_sample = set()
-    intl = 0
-    multi_inst = 0
-    freq = {}
-    pairs = set()
-    pair_map = {}
-    for w in sample_works:
-        aus = w.get('authorships') or []
-        a_ids = work_coauthors(w)
-        inst_ids = set()
-        countries = set()
-        for a in aus:
-            for inst in (a.get('institutions') or []):
-                iid = inst.get('id')
-                cc = inst.get('country_code')
-                if iid:
-                    inst_ids.add(iid)
-                if cc:
-                    countries.add(cc)
-        for cid in a_ids:
-            coauthors_sample.add(cid)
-            freq[cid] = freq.get(cid, 0) + 1
-        if len(countries) >= 2:
-            intl += 1
-        if len(inst_ids) >= 2:
-            multi_inst += 1
-        pair_map[w.get('id', str(len(pair_map)))] = a_ids
-
-    top_nodes = [k for k, _ in sorted(freq.items(), key=lambda kv: (-kv[1], kv[0]))[:300]]
-    node_set = set(top_nodes)
-    n_nodes = len(top_nodes)
-    for ids_list in pair_map.values():
-        pids = [x for x in ids_list if x in node_set]
-        for i in range(len(pids)):
-            for j in range(i + 1, len(pids)):
-                pairs.add((pids[i], pids[j]))
-    edges = len(pairs)
-    density = (2.0 * edges / (n_nodes * (n_nodes - 1))) if n_nodes >= 2 else 0.0
-
-    values = {'78': f'{intl / n_w:.4f}', '79': f'{multi_inst / n_w:.4f}', '80': f'{density:.4f}'}
-    sample_meta_str = f'样本按 publication_date:desc 取最近 {n_w} 篇（非全生涯均值），样本发表日期范围 {sample_start} 至 {sample_end}，作者论文总数 {total_count}，查询日期 {today}'
-    quotes = {
-        '78': f'OpenAlex {self_oa_id}：{sample_meta_str}；其中参与机构覆盖>=2个国家的国际合作论文 {intl} 篇，比例={intl}/{n_w}={intl/n_w:.4f}',
-        '79': f'OpenAlex {self_oa_id}：{sample_meta_str}；其中署名机构数>=2个的跨机构合作论文 {multi_inst} 篇，比例={multi_inst}/{n_w}={multi_inst/n_w:.4f}',
-        '80': f'OpenAlex {self_oa_id}：{sample_meta_str}；取样本内最高频至多300位合作者（本样本实际 {n_nodes} 位）构成共现子网，无向边数={edges}，网络密度=2E/[N(N-1)]={density:.4f}',
-    }
+    core = compute_network_stats_from_works(all_works, self_oa_id, max_works=max_works, fetched_complete=fetched_complete, total_count=total_count, today=today)
+    values = dict(core['values'])
+    quotes = dict(core['quotes'])
     detail = {
         'query_date': today,
         'oa_id': self_oa_id,
+        'max_works_used': max_works,
+        'works_query_url': works_query_url(self_oa_id, '*'),
         'total_works_reported_by_openalex': total_count,
         'career_coauthor_cumulative_complete': bool(fetched_complete),
-        'recent_sample_78_80': {
-            'sample_size_papers': n_w, 'date_start': sample_start, 'date_end': sample_end,
-            'distinct_coauthors_in_sample': len(coauthors_sample),
-            'international_papers': intl, 'multi_institution_papers': multi_inst,
-            'network_top_nodes_cap': 300, 'network_actual_nodes': n_nodes, 'network_edges': edges,
-            'note': '78/79/80 为近期论文样本指标；77 仅在 career_coauthor_cumulative_complete=True 时为全生涯累计值。',
-        },
+        'recent_sample_78_80': core['sample_detail'],
     }
 
     wc_card = oa_author.get('works_count') if isinstance(oa_author, dict) else None
     diff_note = (f'（注：author.id 检索过滤口径共 {total_count} 篇，与作者主页卡片 works_count={wc_card} 存在类型/合并记录统计差异，合作者统计按实际纳入的 {n_all} 篇 authorships 去重计算）'
                  if wc_card and int(wc_card) != total_count else '')
     if fetched_complete:
-        values['77'] = str(len(full_coauthor_set))
-        quotes['77'] = f'OpenAlex {self_oa_id} 全生涯累计口径：共纳入 {n_all} 篇论文（分页游标已全部拉到底 next_cursor 耗尽，检索计数 {total_count}）{diff_note}，查询日期 {today}；全生涯非本人去重合作者人数={len(full_coauthor_set)}'
-        detail['career_distinct_coauthors_full'] = len(full_coauthor_set)
+        quotes['77'] = f'OpenAlex {self_oa_id} 全生涯累计口径：共纳入 {n_all} 篇论文（分页游标已全部拉到底 next_cursor 耗尽，检索计数 {total_count}）{diff_note}，查询日期 {today}；全生涯非本人去重合作者人数={values["77"]}'
+        detail['career_distinct_coauthors_full'] = int(values['77'])
         detail['career_works_included_for_77'] = n_all
     else:
-        detail['partial_career_coauthor_count_not_written_to_77'] = len(full_coauthor_set)
+        detail['partial_career_coauthor_count_not_written_to_77'] = core['full_coauthor_set_size']
         detail['partial_career_works_fetched'] = n_all
         quotes['77'] = ''
 
-    # 获奖前五年窗口（严格不含获奖当年）
     pre_summary = ''
     if str(award_year or '').strip().isdigit():
         ay = int(str(award_year).strip()[:4])
         w_start, w_end = f'{ay - 5}-01-01', f'{ay - 1}-12-31'
-        # 全量已拉齐 或 拉到的最旧论文日期已早于窗口起点 => 窗口内论文无遗漏
         min_fetched_date = min((w.get('publication_date') or '9999-12-31')[:10] for w in all_works)
         window_complete = fetched_complete or (min_fetched_date <= w_start)
         pre_works = [w for w in all_works if w_start <= (w.get('publication_date') or '')[:10] <= w_end]
         pre_freq = {}
         for w in pre_works:
-            for cid in work_coauthors(w):
-                pre_freq[cid] = pre_freq.get(cid, 0) + 1
+            for a in (w.get('authorships') or []):
+                cid = str(((a.get('author') or {}).get('id')) or '').rstrip('/').split('/')[-1]
+                if cid and cid != self_oa_id:
+                    pre_freq[cid] = pre_freq.get(cid, 0) + 1
         pre_total_co = len(pre_freq)
         pre_repeat_co = sum(1 for c in pre_freq.values() if c >= 2)
         pre_repeat_ratio = round(pre_repeat_co / pre_total_co, 4) if pre_total_co else None
@@ -693,12 +876,74 @@ def compute_network_metrics(oa_author, self_oa_id, max_works=400, award_year='',
         'quotes': quotes,
         'detail': detail,
         'pre_award_summary': pre_summary,
-        'partial_77_note': ('' if fetched_complete else f'作者论文总数 {total_count} 超过本次全量分页上限 {max_cumulative_works} 篇（已拉 {n_all} 篇，部分样本去重合作者 {len(full_coauthor_set)} 人），为避免把样本值误当“累计”填入第77列，77 已留空并仅在 metrics_detail 记录部分统计。'),
+        'partial_77_note': ('' if fetched_complete else f'作者论文总数 {total_count} 超过本次全量分页上限 {max_cumulative_works} 篇（已拉 {n_all} 篇，部分样本去重合作者 {core["full_coauthor_set_size"]} 人），为避免把样本值误当“累计”填入第77列，77 已留空并仅在 metrics_detail 记录部分统计。'),
     }
 
 
-def enrich(v_in, research_sources=None, oa_id_hint='', network=True, max_works=400, known_dois=None):
-    """返回 dict(found, notes, oa_id, evidence, metrics_detail)。evidence 自动为 API 算出的硬指标附带可核查来源。"""
+def orcid_checksum_ok(oid):
+    s = str(oid or '').strip().upper()
+    if not re.fullmatch(r'\d{4}-\d{4}-\d{4}-\d{3}[\dX]', s):
+        return False
+    digits = s.replace('-', '')
+    total = 0
+    for ch in digits[:-1]:
+        total = (total + int(ch)) * 2
+    res = (12 - (total % 11)) % 11
+    return ('X' if res == 10 else str(res)) == digits[-1]
+
+
+def collect_verified_orcid(v, en, research_sources=None, name_variants=None):
+    """严格收集本人 ORCID（返回 verified_orcid, conflict_note）：
+    1. 用户/上游显式填入 v[71] 时：校验 MOD 11-2 + 官方 personal-details 完整姓名核名；
+    2. 从 research_sources 正文扫描时：绝不“整页正则提第一个”，要求 ORCID 前紧邻 180 字符窗口内同时出现本人姓氏与完整首名，
+       且通过官方 personal-details 完整姓名核名；若不同来源指向 >=2 个不同且都过核名的 ORCID，判多人资料歧义，一个都不自动采纳。
+    """
+    if v[71].strip():
+        oid = v[71].strip()
+        if orcid_checksum_ok(oid) and orcid_matches(oid, en, name_variants=name_variants):
+            return oid, ''
+        return '', f'输入预填的 ORCID {oid} 未通过 MOD 11-2 校验位或官方完整姓名核名（或存在缩写/首名不一致），已拒绝自动使用，请人工核对。'
+
+    gt, fam = split_person_name(en)
+    tgt_given_full = next((t for t in gt if len(t) >= 2), '')
+    if not fam or not tgt_given_full:
+        return '', '目标英文姓名为空或首名为缩写，无法安全扫描归属 ORCID，已跳过自动提取。'
+
+    local_cands = {}
+    for s in (research_sources or []):
+        if not isinstance(s, dict) or not s.get('text'):
+            continue
+        text = str(s['text'])
+        surl = str(s.get('url') or '(未标URL)')
+        for m in re.finditer(r'\b\d{4}-\d{4}-\d{4}-\d{3}[\dX]\b', text):
+            oid = m.group(0)
+            if oid.startswith('0000-0000') or not orcid_checksum_ok(oid):
+                continue
+            # 取 ORCID 紧邻前方的局部归属片段（120字符），须同时含本人姓与完整首名，防止把同页合作者/参考文献作者的编号认给自己
+            before = text[max(0, m.start() - 120):m.start()]
+            bn = norm_name(before)
+            if norm_name(fam) not in bn or norm_name(tgt_given_full) not in bn:
+                continue
+            local_cands.setdefault(oid, surl)
+    verified_hits = {}
+    for oid, surl in local_cands.items():
+        ok = orcid_matches(oid, en, name_variants=name_variants)
+        if ok:
+            verified_hits[oid] = surl
+    if len(verified_hits) == 1:
+        only_oid = next(iter(verified_hits))
+        return only_oid, ''
+    if len(verified_hits) > 1:
+        detail = '、'.join(f'{oid}（来源 {u[:60]}）' for oid, u in list(verified_hits.items())[:4])
+        return '', (f'发现 {len(verified_hits)} 个不同 ORCID 在各自局部归属上下文中均指向近似姓名并通过了核名（{detail}），'
+                    f'存在多人共用资料/同名歧义，已停止自动采纳其中任何一个（绝不取第一个）。请人工核实本人主页上的唯一 ORCID 后显式填入 v[71] 重跑。')
+    return '', ''
+
+
+def enrich(v_in, research_sources=None, oa_id_hint='', network=True, max_works=400, known_dois=None, name_variants=None, explicit_person_id=''):
+    """返回 dict(found, notes, oa_id, evidence, metrics_detail, person_id)。
+    所有 evidence[kind=api] 的 url 均等于实际请求（去 api_key 后）的精确 URL，可在 api_cache 中由 sha256(url) 定位原始 JSON 供审计复算。
+    """
     v = (list(v_in) + [''] * 96)[:96]
     v = [str(x or '') for x in v]
     en = clean_en_name(v[2])
@@ -709,15 +954,11 @@ def enrich(v_in, research_sources=None, oa_id_hint='', network=True, max_works=4
     verified_orcid = ''
 
     try:
-        cands = []
-        if v[71].strip():
-            cands.append(v[71].strip())
-        for s in (research_sources or []):
-            if s.get('text'):
-                cands.extend(extract_orcids_from_text(s.get('text')))
-        verified_orcid = next((ok for ok in (orcid_matches(c, en) for c in dict.fromkeys(cands)) if ok), '')
-    except Exception:
-        pass
+        verified_orcid, oc_note = collect_verified_orcid(v, en, research_sources=research_sources, name_variants=name_variants)
+        if oc_note:
+            notes.append(oc_note)
+    except Exception as e:
+        notes.append('ORCID 归属核验异常（已跳过自动提取）：' + _redact(str(e))[:100])
 
     all_known_dois = [d for d in (known_dois or []) if d]
     if v[56].strip():
@@ -726,7 +967,7 @@ def enrich(v_in, research_sources=None, oa_id_hint='', network=True, max_works=4
     oa = None
     oa_how = ''
     try:
-        oa, oa_how, pending_note = find_openalex_author(v, verified_orcid, known_dois=all_known_dois)
+        oa, oa_how, pending_note = find_openalex_author(v, verified_orcid, known_dois=all_known_dois, name_variants=name_variants)
         if pending_note and not oa:
             notes.append(pending_note)
     except Exception as e:
@@ -735,64 +976,71 @@ def enrich(v_in, research_sources=None, oa_id_hint='', network=True, max_works=4
     if not verified_orcid and oa:
         try:
             cand_oid = ((oa.get('ids') or {}).get('orcid') or '').replace('https://orcid.org/', '')
-            if cand_oid and orcid_matches(cand_oid, en):
+            if cand_oid and orcid_matches(cand_oid, en, name_variants=name_variants):
                 verified_orcid = cand_oid
         except Exception:
             pass
-    if verified_orcid and not v[71].strip():
+    if verified_orcid:
+        # 无论是新提取还是用户预填，只要通过官方 personal-details 完整核名，统一附上精确 URL 的 kind=api 证据供 api_cache 核对
         found['71'] = verified_orcid
-        notes.append(f'ORCID {verified_orcid} 经 ORCID 官方接口姓名核对')
+        if not v[71].strip():
+            notes.append(f'ORCID {verified_orcid} 经 ORCID 官方接口完整姓名核对（family-name + given-names 全名一致）')
         evidence['71'] = {
             'url': f'https://pub.orcid.org/v3.0/{verified_orcid}/personal-details',
-            'quote': f'ORCID 官方 personal-details 姓名记录核对一致：family/given 与本人匹配，ORCID={verified_orcid}',
-            'kind': 'api',
+            'quote': f'ORCID 官方 personal-details 姓名记录核对一致：family-name 与首名完整匹配目标 {en}，ORCID={verified_orcid}',
+            'kind': 'api', 'orcid': verified_orcid,
         }
 
     oa_id = ''
     try:
-        # oa_id_hint 也须通过机构或 ORCID 交叉核验才采纳（不能只凭名字相符）
+        # oa_id_hint 也须通过严格完整姓名 + 完整机构身份(Jaccard>=0.6) 或 ORCID 交叉核验
         if not oa and oa_id_hint:
             cand_oa = oa_author_by_id(oa_id_hint)
-            if cand_oa and given_ok(cand_oa.get('display_name', ''), en):
+            if cand_oa and given_ok(cand_oa.get('display_name', ''), en, name_variants=name_variants):
                 node_oid = ((cand_oa.get('ids') or {}).get('orcid') or '').replace('https://orcid.org/', '')
-                oid_cross_ok = (bool(verified_orcid) and node_oid.lower() == verified_orcid.lower()) or bool(node_oid and orcid_matches(node_oid, en))
-                aff_cross_ok = _author_aff_hit(cand_oa, _org_tokens_from(v[21])) >= 1
-                if oid_cross_ok or aff_cross_ok:
+                oid_cross_ok = (bool(verified_orcid) and node_oid.lower() == verified_orcid.lower()) or bool(node_oid and orcid_matches(node_oid, en, name_variants=name_variants))
+                aff_score = _author_aff_hit(cand_oa, v[21])
+                if oid_cross_ok or aff_score >= 0.6:
                     oa = cand_oa
-                    oa_how = '指定 OpenAlex 节点（oa_id_hint）经姓名+机构/ORCID 交叉核验一致'
+                    oa_how = f'指定 OpenAlex 节点（oa_id_hint）经完整姓名+完整机构/ORCID 交叉核验一致（机构重合度 {aff_score:.2f}）'
                 else:
-                    notes.append(f'指定的 oa_id={oa_id_hint} 仅姓名拼写相近，未通过机构或 ORCID 交叉核验，已按“作者身份待核”拒绝自动写入指标（确属本人请补充 ORCID 或 --known-dois）。')
+                    notes.append(f'指定的 oa_id={oa_id_hint} 完整姓名虽相近，但机构重合度不足（{aff_score:.2f}<0.60）且无 ORCID 交叉吻合，已按“作者身份待核”拒绝写入指标。')
+            elif cand_oa:
+                notes.append(f'指定的 oa_id={oa_id_hint} 的节点姓名（{cand_oa.get("display_name", "")}）与目标完整首名不符或为缩写，已拒绝写入指标。')
         if oa:
             oa_id = oa['id'].rstrip('/').split('/')[-1]
+            # 确保规范 authors/{oa_id} 节点 JSON 已按精确 URL 缓存，72/73 的证据 URL 可 1:1 在 api_cache 复核数值
+            author_full = oa_author_by_id(oa_id) or oa
             oa_author_url = f'https://api.openalex.org/authors/{oa_id}'
-            if not v[72].strip() and oa.get('works_count') is not None:
-                found['72'] = str(oa['works_count'])
-                evidence['72'] = {'url': oa_author_url, 'quote': f"OpenAlex 作者记录 id={oa_id}，works_count（论文总数）={oa['works_count']}", 'kind': 'api'}
-            if not v[73].strip() and oa.get('cited_by_count') is not None:
-                found['73'] = str(oa['cited_by_count'])
-                evidence['73'] = {'url': oa_author_url, 'quote': f"OpenAlex 作者记录 id={oa_id}，cited_by_count（总被引次数）={oa['cited_by_count']}", 'kind': 'api'}
+            if not v[72].strip() and author_full.get('works_count') is not None:
+                found['72'] = str(author_full['works_count'])
+                evidence['72'] = {'url': oa_author_url, 'quote': f"OpenAlex 作者记录 id={oa_id}，works_count（论文总数）={author_full['works_count']}", 'kind': 'api', 'author_id': oa_id}
+            if not v[73].strip() and author_full.get('cited_by_count') is not None:
+                found['73'] = str(author_full['cited_by_count'])
+                evidence['73'] = {'url': oa_author_url, 'quote': f"OpenAlex 作者记录 id={oa_id}，cited_by_count（总被引次数）={author_full['cited_by_count']}", 'kind': 'api', 'author_id': oa_id}
             if not v[51].strip():
-                ws = representative_works(oa, en, 3)
+                ws = representative_works(author_full, en, 3)
                 if ws:
                     v51, v53, v56 = format_works_fields(ws)
                     found['51'], found['53'], found['56'] = v51, v53, v56
                     notes.append(f'代表作经 OpenAlex {oa_id} 单篇 DOI 逐篇核验署名（{oa_how}）')
-                    for col, w in (('51', ws[0]), ('53', ws[0]), ('56', ws[0])):
+                    for col in ('51', '53', '56'):
                         evidence[col] = {
-                            'url': 'https://doi.org/' + w['doi'],
-                            'quote': f"代表作首篇 {w['title']}（{w['year']}），OpenAlex 单篇 DOI 记录作者含 {oa_id}，被引 {w['cited']} 次（多篇完整列表见字段值）",
-                            'kind': 'api',
+                            'url': ws[0]['openalex_url'],
+                            'quote': f"代表作首篇 {ws[0]['title']}（{ws[0]['year']}），OpenAlex 单篇 DOI 记录作者含 {oa_id}，被引 {ws[0]['cited']} 次；逐篇署名均按 {oa_id} 核验（多篇 DOI 逐篇缓存复核）",
+                            'kind': 'api', 'author_id': oa_id,
                         }
             if network:
                 try:
-                    nm = compute_network_metrics(oa, oa_id, max_works=max_works, award_year=v[18])
+                    nm = compute_network_metrics(author_full, oa_id, max_works=max_works, award_year=v[18])
                     vals, quotes = nm.get('values', {}), nm.get('quotes', {})
                     metrics_detail = nm.get('detail') or {}
+                    works_first_url = metrics_detail.get('works_query_url') or works_query_url(oa_id, '*')
                     for col, val in vals.items():
                         if not v[int(col)].strip() and quotes.get(col):
                             found[col] = val
-                            evidence[col] = {'url': f'https://api.openalex.org/authors/{oa_id}/works', 'quote': quotes[col], 'kind': 'api'}
-                    notes.append('合作网络指标口径：77 为全生涯累计合作者（拉齐全量才填），78/79/80 为近期论文样本比例与密度（样本起止日期、论文数、查询日期见各字段证据 quote）')
+                            evidence[col] = {'url': works_first_url, 'quote': quotes[col], 'kind': 'api', 'author_id': oa_id, 'max_works': max_works}
+                    notes.append('合作网络指标口径：77 为全生涯累计合作者（拉齐全量才填），78/79/80 为近期论文样本比例与密度（样本起止日期、论文数、查询日期见 quote；78/79 分母已剔除机构/国家缺失论文，缺失篇数见 metrics_detail.recent_sample_78_80）')
                     if nm.get('pre_award_summary'):
                         notes.append(nm['pre_award_summary'])
                     if nm.get('partial_77_note'):
@@ -803,19 +1051,23 @@ def enrich(v_in, research_sources=None, oa_id_hint='', network=True, max_works=4
         notes.append('OpenAlex 指标计算遇到异常已跳过：' + _redact(str(e))[:120])
     try:
         if v[63].strip() and not v[65].strip():
-            co = geocode_place(v[63], v[64])
-            if co:
+            co, req_url = geocode_place_with_url(v[63], v[64])
+            if co and req_url:
                 found['65'] = co
                 notes.append(f'城市经纬度按工作地 {v[63]} 核验（国家与州名一致）')
-                city_part = extract_city_and_state(v[63])[0]
                 evidence['65'] = {
-                    'url': 'https://geocoding-api.open-meteo.com/v1/search?name=' + urllib.parse.quote(city_part),
-                    'quote': f"Open-Meteo 地理编码 {v[63]}（国家代码匹配） -> {co}",
+                    'url': req_url,
+                    'quote': f"Open-Meteo 地理编码请求返回结果中经与 v[65] 逐坐标核对：{v[63]} -> {co}",
                     'kind': 'api',
                 }
     except Exception:
         pass
-    return dict(found=found, notes=[_redact(n) for n in notes], oa_id=oa_id, evidence=evidence, metrics_detail=metrics_detail)
+    v_after = list(v)
+    for k, val in found.items():
+        if str(k).isdigit():
+            v_after[int(k)] = val
+    person_id = compute_person_id(v_after, explicit_person_id=explicit_person_id)
+    return dict(found=found, notes=[_redact(n) for n in notes], oa_id=oa_id, evidence=evidence, metrics_detail=metrics_detail, person_id=person_id)
 
 
 def DOI_LIKE(s):

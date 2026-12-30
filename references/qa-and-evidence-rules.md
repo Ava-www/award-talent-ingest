@@ -22,7 +22,8 @@
 {
   "id": "2025-计算机科学-吉勒·布拉萨尔",
   "prize": "图灵奖",
-  "url": "https://amturing.acm.org/award_winners/brasard_...",
+  "url": "https://awards.acm.org/award-recipients/brassard_UJ34503",
+  "person_id": "ORCID:0000-0002-4380-117X",
   "home": "https://...个人主页或机构页",
   "img": "https://...官方头像URL",
   "notes": "采集说明：父母单位查到的依据；哪些渠道查过仍无可靠公开信息故留空；ORCID若未填写的核查结论；样本指标口径说明。",
@@ -30,7 +31,7 @@
   "field_evidence": {
     "14": {"url": "https://...原文URL", "quote": "原文中逐字复制的一句话"},
     "31": {"url": "https://...CV或母校页面", "quote": "B.Sc., University of ..., 1979"},
-    "71": {"url": "https://pub.orcid.org/v3.0/0000-.../personal-details", "quote": "...", "kind": "api"}
+    "71": {"url": "https://pub.orcid.org/v3.0/0000-.../personal-details", "quote": "...", "kind": "api", "orcid": "0000-..."}
   }
 }
 ```
@@ -38,6 +39,7 @@
 - `v` 严格 96 个字符串，不能用数字类型 `2024` 或 `null` 代替 `'2024'` 或 `''`。
 - `id == v[0]`，格式 `'{v[18]}-{v[20]}-{v[1]}'`（如 `'2026-化学-亨利·卡甘'`）。
 - `notes` 写详实的中文核查笔记（多个要点用 `；` 分隔），是留给用户看的“我为什么填/为什么留空”说明区。
+- `person_id`（顶层可选但建议保留）：跨奖项稳定人物标识（同一人的多次获奖事件共享同一个 `person_id`）。推荐直接用 `verify_metrics.py` 结果中的 `person_id`（`ORCID:...` 优先，否则 `NAME:...:B<出生年>` 兜底），也可显式指定同一字符串绑定同人记录；**不要写进 `v` 数组**。
 
 ## 2. `field_evidence` 与 `sources.json` 写法
 
@@ -46,8 +48,11 @@
   - `url`：你看到那句话的真实网页 URL（不是搜索结果页 URL，也不是把数据库内网 IP 写进去）。该 URL 的正文**必须**同时保存到 `sources.json` 并传给 `--sources`，否则严格模式下报 `source_not_cached` / `sources_not_provided`。
   - `quote`：**从该网页正文中逐字复制**的一段原文（长度建议 12–220 字；英文可以就是一句英文原句，无需先翻译成中文再放进 quote）。程序比对时忽略大小写与空白差异，但不允许你改词或把两句相隔很远的话拼成一句。
   - 若一个字段由两个来源合并支撑，可写成列表 `[{url, quote}, {url, quote}]`（脚本支持字典或列表）。
-  - **基础锚定列 `{0, 1, 2, 17, 18, 20}`** 统一用顶层 `profile.url`（官方得主名单/个人页）作来源，导出 Sheet2 会自动附上该 URL。
-- **API 硬指标列**（`51, 53, 56, 65, 71, 72, 73, 77, 78, 79, 80`）：必须采用 `verify_metrics.py` 输出结果中的 `evidence` 字典合并进 `field_evidence`（带 `'kind': 'api'`、url 与说明统计口径的 quote）。**严禁手填 72/73/77–80 等数值而不附 API 证据**，否则报 `missing_api_evidence`。`77` 只在全生涯分页拉齐时填入，未拉全留空；`78/79/80` 为近期样本比例，quote 写明样本起止日期与论文数；获奖前五年指标存于 `metrics_detail.pre_award_5y` 与 `notes`。
+  - **基础锚定列 `{0, 1, 2, 17, 18, 20}`**：统一由顶层 `profile.url`（官方得主名单/个人页）核验——**必须把该官方页真实正文存进 `--sources` 的 `sources.json`**，脚本会自动核对英文姓氏+完整首名（缩写不自动过）、`v[18]` 年份、奖项族与 `v[20]` 学科线索；同时硬校验 `v[0] == "{v[18]}-{v[20]}-{v[1]}"`。若个别锚定项在总名单页未体现，可在对应 `field_evidence[str(c)]` 单独绑定含该值的网页 URL+quote（quote 逐字在 `sources.json` 命中）。缺官方 URL 报 `anchor_official_url_missing`、官方页未缓存报 `anchor_official_source_not_cached`、内容不符报 `anchor_official_mismatch`。
+- **API 硬指标列白名单**（仅 `{51, 53, 56, 65, 71, 72, 73, 77, 78, 79, 80}` 允许 `kind="api"`）：必须采用 `verify_metrics.py` 输出结果中的 `evidence` 字典合并进 `field_evidence`，并保留 `verify_metrics.py` 生成的 **`api_cache/` 目录**传给审计/导出的 `--api-cache`（或放在 `sources.json` 同级自动探测）。审计会按每条证据 URL 计算 `sha256(sanitize_url(url))[:32].json` 找到缓存 JSON 并核对**具体数值/身份**：`72/73` 对 `works_count`/`cited_by_count`、`71` 对 `personal-details` 的 family+given 完整姓名、`65` 对 `results` 坐标格式化结果、`51/53/56` 逐 DOI 对单篇 OpenAlex `authorships`（必须含本人 `author_id`）与 `title`/`publication_year`、`77–80` 从 `works?...&cursor=%2A` 第一页起沿 `meta.next_cursor` 读完全部缓存页后用 `compute_network_stats_from_works` 重算比对。
+- **非 API 字段严禁 `kind="api"`**：其余任何字段的证据里只要出现 `kind="api"`，报 `api_evidence_on_non_api_field` 且仍要求网页 URL + 正文逐字 quote 与语义核对。
+- **数值/身份错配永不降级**：`api_value_mismatch`（填值与缓存 JSON 复算不符）、`api_identity_mismatch`（ORCID/论文署名与本人不符）、`inconsistent_author_id`（不同证据混了不同 OpenAlex 作者节点）**始终为 error**，即使加 `--no-strict-evidence` 或 `--allow-uncached-sources` 也不会放行；只有“缺来源缓存/缺 API 缓存响应”（`api_response_not_cached` 等）可在非正式预览模式下临时降级。
+- **口径元数据**：`77` 只在全生涯分页拉齐时填入；`78/79/80` 为近期样本比例与密度，78/79 分母已剔除国家/机构信息缺失的论文（缺失篇数在 `metrics_detail.recent_sample_78_80.excluded_missing_*`，研究分析须同读样本起止日期）；获奖前五年指标存于 `metrics_detail.pre_award_5y` 与 `notes`。
 - 公式派生列 `50`（学术年龄）：由 `43`（博士毕业年）或 `47`（首个任职年）公式派生，要求 43 或 47 至少一个有值，同时建议给对应来源引句。
 
 ### `sources.json`（数组，传给脚本做原文包含核验）
@@ -109,18 +114,20 @@
 python3 <SKILL_DIR>/scripts/audit_fields.py \
   --profile work/profiles_dir \
   --sources work/sources.json \
+  --api-cache work/api_cache \
   --out work/audit_report.json
 ```
 
 门禁标准（`audit_fields.py` 与 `build_deliverables.py` **默认严格一致**，内部审计不会偷偷关掉严格开关）：
 - **必须做到 0 个 error**（退出码 0），error 规则包括：
   1. 基础格式类：`placeholder`、`orcid_checksum`（MOD 11-2）、`geo_format`/`geo_range`、硬指标整数/四位小数格式（`api_int_format`/`api_ratio_format`）、`year_order`；
-  2. 证据链完整性类：`missing_evidence`（非空事实字段无 `{url, quote}`）、`missing_api_evidence`（API 硬指标手填无 `kind=api` 证据）、`sources_not_provided`（未传 `--sources`）、`source_not_cached`（来源 URL 不在正文缓存）、`quote_not_in_source`（引句不在正文原句中）、`quote_too_short`；
+  2. 证据链与 API 缓存核验类：`missing_evidence`（非空事实字段无 `{url, quote}`）、`missing_api_evidence`、`api_evidence_on_non_api_field`（非白名单列滥用 `kind="api"`）、`api_response_not_cached`（API 响应未在 `api_cache` 缓存或游标链不全）、`api_value_mismatch`（数值与缓存复算不符）、`api_identity_mismatch`（ORCID 全名/代表作作者节点与档案不符）、`inconsistent_author_id`（跨证据混入不同 OpenAlex 节点）、`anchor_official_url_missing` / `anchor_official_source_not_cached` / `anchor_official_mismatch`（锚定列未通过官方页核对）、`anchor_id_format_mismatch`（编号与年份-学科-姓名不符）、`sources_not_provided`（未传 `--sources`）、`source_not_cached`（来源 URL 不在正文缓存）、`quote_not_in_source`（引句不在正文原句中）、`quote_too_short`；
   3. **字段-证据语义对应核对**（确定性规则护栏，针对已通过原文逐字匹配的引句）：
      - `semantic_evidence_mismatch`：学历/学位类字段（12/13 及列名含“学历/学位”）的引句不含任何学历、学位或毕业线索（如“母亲是小学教师”可支持母亲职业，**不能**支持母亲最高学历）；
      - `kinship_evidence_mismatch`：列名以“父亲/母亲/配偶”开头时，引句未出现对应亲属称谓词（防止拿本人或导师履历冒充父母经历）；
      - `year_value_not_in_quote`：纯年份字段（列名以“年份”结尾）填写的 4 位年份未出现在已核验原文引句中（防止张冠李戴引用别的事件年份）。
-     - 说明：语义核对是“防止明显错配”的规则护栏，对职业等开放词汇的语义最终仍由模型结合 `notes` 人工复核，脚本对罕见职业词仅给 `check_occupation_semantics` 警告提醒，不误杀。
+   5. **同人多次获奖提示（非错误）**：`audit_report.json` 顶层 `person_index` 汇总 `total_event_records`、`unique_person_count_by_person_id` 与 `multi_award_persons` 清单，供跨奖项人数去重；同人不同年份的多条记录**不会**被判为 `duplicate_id`。
+    - 说明：语义核对是“防止明显错配”的规则护栏，对职业等开放词汇的语义最终仍由模型结合 `notes` 人工复核，脚本对罕见职业词仅给 `check_occupation_semantics` 警告提醒，不误杀。
   4. 跨档案重复：`duplicate_id`（同一批次两个档案使用同一编号）。**注意区分**：编号规则 `年份-学科-中文姓名` 是“获奖事件编号”，同一人两次获奖在库内按不同年份各建一条独立编号并互注（如 `2018-计算机科学-杰弗里·辛顿` 与 `2024-物理学-杰弗里·辛顿`），这是合法设计；拦截的是同一批中两条记录误用同一个编号导致文件覆盖或重复入库。加载档案时脚本**不会**按 id 静默去重吞记录，导出时文件名也做防碰撞处理，绝不后写覆盖前写。
 - 查不到或补不上可靠证据的非空字段：最稳妥的处理是**把字段值清空留 `''`** 并在 `notes` 写明已查渠道与留空原因。`build_deliverables.py` 在审计被拦截时会自动写出 `candidates_pending.json`（保留待核候选字段值与原因，供核对）；只有显式传 `--allow-errors` 才会导出草稿，且文件名强制为 `拔尖创新人才档案_候选诊断稿_未过审.xlsx` 并带醒目标记。
 
@@ -143,6 +150,7 @@ python3 <SKILL_DIR>/scripts/audit_fields.py \
          fn.write_text(json.dumps(obj, ensure_ascii=False), encoding='utf-8')
      ```
      **注意 `url` 必须与 `missing_urls.txt` 中的字符串一字不差**（参数顺序、URL 编码都要一致，因为内部缓存文件名就是按去密钥 URL 字符串哈希计算的，等价于 `metrics_core.cache_file_name(url)`）。保存后再跑一次 `verify_metrics.py`（仍可带 `--offline`）即可从缓存完成计算并产出全部 `evidence`。
+   - **重要**：严格审计同样需要读取这套 `api_cache`（`77` 还会沿 `next_cursor` 检查后续每一页是否都已缓存）。若第一页尚未缓存导致首轮 `missing_urls.txt` 只列出第一页，按第 1 轮补完第一页后再跑一次 `--offline` 让它列出下一页 URL，直到 `missing_urls` 为空且 `77` 正常产出。官方得主页正文同样要用网页工具抓回存进 `sources.json` 并在 `profile.url` 写上该地址，否则锚定列会报错。
 2. **网页证据来源**：`sources.json` 里 `text` 直接放 Agent 网页工具抓回来的页面正文，`field_evidence` 的 `url` 用该网页地址，后续 `audit_fields.py` 本地比对不依赖网络，照常能抓出假引句。
 3. **照片获取**：若沙箱 Python 下不了图片，用浏览工具下载图片或先保存到本地文件再调用 `fetch_photo.py --file ... --out ...`。
 4. **数据库脚本不在沙箱里调用**：在没有 `upsert_base.py` 或没有本地 `127.0.0.1:18769` 服务的环境（比如 ChatGPT 云端），只输出通用交付包（Excel + Markdown + JSON），把 zip 下载链接发给用户即可。

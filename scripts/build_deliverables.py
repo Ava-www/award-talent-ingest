@@ -6,6 +6,7 @@
    - Sheet2 字段来源与证据（每个非空字段一行：字段名、字段值、来源URL、原文引句）
    - Sheet3 采集质检与说明（按14组填写率、质检结果、口径说明）
    （若运行环境无 openpyxl，自动降级生成 UTF-8 BOM CSV 文件，不报错中断。）
+   - Sheet4 人物去重索引（按稳定 person_id 关联同一人多次获奖事件，跨奖项人数按此表去重）
 2) 每人一份按14个分组排版的 Markdown 深度档案（含来源证据链接）。
 3) 整理后的 profiles/*.json 与可选 zip 打包。
 """
@@ -21,6 +22,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import audit_fields as af
+import metrics_core as mc
 
 GROUP_COLORS = [
     'D9E2F3', 'FCE4D6', 'FFF2CC', 'E2EFDA', 'DDEBF7', 'F8CBAD', 'EAD1DC',
@@ -53,13 +55,13 @@ def evidence_rows_for(prof, meta):
             for x in evs:
                 rows.append([prof.get('id', ''), v[1], gname, c, meta['fields'][c], val, x.get('url', ''), x.get('quote', ''), x.get('kind', 'web')])
         elif c in af.ANCHOR_COLS and str(prof.get('url') or '').strip():
-            rows.append([prof.get('id', ''), v[1], gname, c, meta['fields'][c], val, str(prof.get('url')).strip(), '基础身份/奖项锚定列，统一以官方得主名单页或个人官方页（profile.url）为来源', 'official_page'])
+            rows.append([prof.get('id', ''), v[1], gname, c, meta['fields'][c], val, str(prof.get('url')).strip(), '基础身份/奖项锚定列，已与官方来源页缓存正文核对人物姓名/年份/奖项/学科对应（官方页：profile.url）', 'official_page'])
         else:
             rows.append([prof.get('id', ''), v[1], gname, c, meta['fields'][c], val, '（未单独绑定字段级证据，见 notes）', prof.get('notes', '')[:500] if isinstance(prof.get('notes'), str) else str(prof.get('notes', ''))[:500], 'notes'])
     return rows
 
 
-def build_markdown(prof, audit_res, fields, include_doi=False, candidate_draft=False):
+def build_markdown(prof, audit_res, fields, include_doi=False, candidate_draft=False, person_id=''):
     v = prof['v']
     evid = prof.get('field_evidence') or {}
     notes = prof.get('notes', '')
@@ -70,7 +72,8 @@ def build_markdown(prof, audit_res, fields, include_doi=False, candidate_draft=F
     lines = [
         f"# {v[1]}（{v[2] or v[1]}）拔尖创新人才档案",
         '',
-        f"- **人物编号**：{v[0]}",
+        f"- **人物编号（获奖事件编号）**：{v[0]}",
+        f"- **稳定人物标识（person_id，跨奖项同人关联）**：{person_id or prof.get('person_id') or mc.compute_person_id(v)}",
         f"- **奖项与年份**：{v[17]}（{v[18]}年，{v[20]}）",
         f"- **个人资料来源**：{prof.get('url') or '见证据明细'}",
         f"- **质检状态**：{qstatus}，警告 {audit_res['warning_count']} 条",
@@ -114,7 +117,7 @@ def build_markdown(prof, audit_res, fields, include_doi=False, candidate_draft=F
     return '\n'.join(lines) + '\n'
 
 
-def write_excel(path_xlsx, profiles, audits, fields_meta, audit_summary, include_doi, candidate_draft=False):
+def write_excel(path_xlsx, profiles, audits, fields_meta, audit_summary, include_doi, candidate_draft=False, person_rows=None):
     try:
         from openpyxl import Workbook
         from openpyxl.styles import Font, Alignment, PatternFill, Border, Side
@@ -199,18 +202,23 @@ def write_excel(path_xlsx, profiles, audits, fields_meta, audit_summary, include
     # Sheet 3：采集质检与说明
     ws3 = wb.create_sheet('采集质检与说明')
     today = datetime.date.today().isoformat()
+    s3_hdr_row = 12
     notes_rows = [
         ['说明项', '内容'],
-        ['档案性质', '候选诊断稿（含未过审字段，仅供核对，不可直接作为正式档案/入库表）' if candidate_draft else '正式档案（默认严格证据门禁已通过：事实字段含来源URL+原文引句并经正文缓存核对）'],
+        ['档案性质', '候选诊断稿（含未过审字段，仅供核对，不可直接作为正式档案/入库表）' if candidate_draft else '正式档案（默认严格证据门禁已通过：事实字段与锚定列均经正文核对，API指标已对照缓存JSON复算）'],
         ['生成日期', today],
         ['列口径', f'默认展示 {len(keep)} 列（隐藏代表作DOI列索引56；内部JSON仍保留完整96列）'],
+        ['跨奖项人数去重', f"本批事件记录 {len(profiles)} 条；按稳定 person_id 去重后人数 {len(person_rows or [])} 人（详见「人物去重索引」工作表）"],
+        ['person_id 口径', '稳定人物标识，优先取核名 ORCID（ORCID:xxxx），无 ORCID 时退化为英文全名+出生年键；跨奖项统计人数须按 person_id 去重而非直接数事件行'],
         ['经纬度格式', '统一为「北纬/南纬 XX.XXXX°，东经/西经 YY.YYYY°」四位小数方向格式'],
         ['留空原则', '查不到可靠公开来源或未经核实的字段一律留空，绝不填写「没有查到/暂无」或猜测编造'],
-        ['ORCID与代表作', 'ORCID 经官方 personal-details 核对姓名；代表作逐篇调 OpenAlex 单篇 DOI 核验本人署名'],
-        ['证据核对', '字段证据表中的原文引句由 audit_fields.py 与缓存网页正文做原文包含核对'],
-        [],
-        ['人物编号', '中文姓名', '质检结果', '错误数', '警告数', '已填可见字段', '各分组填写率', '核查备注'],
+        ['ORCID与代表作', 'ORCID 经官方 personal-details 完整姓名核对（缩写不自动放行）；代表作逐篇调 OpenAlex 单篇 DOI 核验本人署名并对照 api_cache JSON'],
+        ['证据核对', '事实字段原文引句与缓存正文逐字核对并做学历/亲属/年份语义核对；锚定列与官方名单页核对姓名/年份/奖项/学科'],
     ]
+    s3_hdr_row = len(notes_rows) + 2
+    notes_rows.append([])
+    notes_rows.append(['人物编号', '中文姓名', '质检结果', '错误数', '警告数', '已填可见字段', '各分组填写率', '核查备注'])
+    assert s3_hdr_row == len(notes_rows)
     for a, p in zip(audits, profiles):
         rates = '；'.join(f"{g['group']} {g['fill_rate']}%" for g in a['groups'])
         notes_val = p.get('notes', '')
@@ -223,16 +231,31 @@ def write_excel(path_xlsx, profiles, audits, fields_meta, audit_summary, include
     for r_idx, row in enumerate(notes_rows, 1):
         for c_idx, val in enumerate(row, 1):
             cell = ws3.cell(row=r_idx, column=c_idx, value=val)
-            cell.font = font_hdr if r_idx in (1, 10) else font_body
+            cell.font = font_hdr if r_idx in (1, s3_hdr_row) else font_body
             cell.alignment = align_body
     for i, w in enumerate([26, 16, 12, 10, 10, 16, 80, 60], 1):
         ws3.column_dimensions[get_column_letter(i)].width = w
+
+    # Sheet 4：人物去重索引（按稳定 person_id 关联多次获奖事件，跨奖项统计人数用）
+    ws4 = wb.create_sheet('人物去重索引')
+    h4 = ['稳定人物标识（person_id）', '关联的获奖事件编号（多个用换行分隔）', '获奖事件次数', '姓名', '获奖年份与学科列表', 'person_id 生成依据']
+    prows = list(person_rows or [])
+    for r_idx, row in enumerate([h4] + prows, 1):
+        for c_idx, val in enumerate(row, 1):
+            cell = ws4.cell(row=r_idx, column=c_idx, value=val)
+            cell.font = font_hdr if r_idx == 1 else font_body
+            cell.alignment = align_hdr if r_idx == 1 else align_body
+            if r_idx == 1:
+                cell.fill = PatternFill('solid', fgColor='D9E2F3')
+    ws4.freeze_panes = 'A2'
+    for i, w in enumerate([30, 42, 14, 24, 42, 18], 1):
+        ws4.column_dimensions[get_column_letter(i)].width = w
 
     wb.save(str(path_xlsx))
     return True
 
 
-def write_csv_fallback(out_dir, profiles, audits, fields_meta, include_doi, candidate_draft=False):
+def write_csv_fallback(out_dir, profiles, audits, fields_meta, include_doi, candidate_draft=False, person_rows=None):
     fields = fields_meta['fields']
     keep = [i for i in range(96) if i != 56 or include_doi]
     prefix = '拔尖创新人才档案_候选诊断稿_未过审' if candidate_draft else '拔尖创新人才档案_主表'
@@ -249,6 +272,12 @@ def write_csv_fallback(out_dir, profiles, audits, fields_meta, include_doi, cand
         for p in profiles:
             for r in evidence_rows_for(p, {'fields': fields, 'include_doi': include_doi}):
                 w.writerow(r)
+    p4 = out_dir / '人物去重索引.csv'
+    with open(p4, 'w', encoding='utf-8-sig', newline='') as f:
+        w = csv.writer(f)
+        w.writerow(['person_id', '事件编号列表', '事件次数', '姓名', '奖项年份列表', '生成依据'])
+        for r in (person_rows or []):
+            w.writerow(r)
     return str(p1)
 
 
@@ -257,7 +286,8 @@ def main():
     ap.add_argument('--profiles', required=True, help='profile JSON 路径或包含 profile.json 的目录（支持数组、{records:[]} 或单人 dict）')
     ap.add_argument('--out-dir', required=True, help='输出目录')
     ap.add_argument('--include-doi-col', action='store_true', help='在 Excel/Markdown 中也展示第56列代表作DOI（默认隐藏）')
-    ap.add_argument('--sources', default='', help='正式导出强烈建议且默认必需：sources.json 正文缓存（非API事实字段必须核对引句出自缓存正文）')
+    ap.add_argument('--sources', default='', help='正式导出默认必需：sources.json 正文缓存（事实字段与锚定列均须核对引句/官方名单出处）')
+    ap.add_argument('--api-cache', default='', help='verify_metrics.py 生成的 api_cache 目录（API 硬指标数值与缓存原始 JSON 逐项核对复算）')
     ap.add_argument('--no-strict-evidence', dest='strict_evidence', action='store_false', default=True,
                     help='非正式预览模式：缺证据仅警告；如需据此导出请务必加 --allow-errors（正式导出默认严格拦截）')
     ap.add_argument('--allow-uncached-sources', action='store_true', help='允许证据 URL 不在 --sources 正文缓存中（默认拦截）')
@@ -273,11 +303,15 @@ def main():
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     sources_idx = af.load_sources_index(args.sources)
+    cache_dirs = af.resolve_api_cache_dirs(args.api_cache, args.profiles, args.sources)
     audits = [af.audit_one(p, sources_idx=sources_idx,
                            strict_evidence=args.strict_evidence,
-                           require_source_text=not args.allow_uncached_sources) for p in profiles]
+                           require_source_text=not args.allow_uncached_sources,
+                           api_cache_dirs=cache_dirs, allow_uncached_api=args.allow_uncached_sources) for p in profiles]
     audits = af.apply_cross_record_errors(audits, profiles)
-    audit_report = {'ok': all(a['ok'] for a in audits), 'total_people': len(profiles), 'people': audits}
+    person_index, person_list = af.compute_person_index(profiles)
+    person_rows = [[e['person_id'], '\n'.join(e['event_ids']), len(e['event_ids']), ' / '.join(e['names']), '；'.join(e['prize_years']), e['person_id_basis']] for e in person_list]
+    audit_report = {'ok': all(a['ok'] for a in audits), 'total_people': len(profiles), 'person_index': person_index, 'people': audits}
     (out_dir / 'audit_report.json').write_text(json.dumps(audit_report, ensure_ascii=False, indent=2), encoding='utf-8')
 
     # 凡有字段未过证据门禁，就生成“候选保留清单”（缺证据但已填值的字段供人工核对或补证，绝不混称正式已证实数据）
@@ -322,13 +356,16 @@ def main():
         if fn != base_fn:
             renamed_files.append({'id': p.get('id'), 'base_name': base_fn, 'saved_as': fn})
         used_names[fn.lower()] = True
-        (out_dir / 'json' / f'{fn}.json').write_text(json.dumps(p, ensure_ascii=False, indent=2), encoding='utf-8')
-        (out_dir / 'markdown' / f'{fn}.md').write_text(build_markdown(p, a, fields, args.include_doi_col, candidate_draft=candidate_draft), encoding='utf-8')
+        pid = a.get('person_id') or mc.compute_person_id(p['v'], explicit_person_id=str(p.get('person_id') or ''))
+        p_out = dict(p, person_id=pid)
+        (out_dir / 'json' / f'{fn}.json').write_text(json.dumps(p_out, ensure_ascii=False, indent=2), encoding='utf-8')
+        (out_dir / 'markdown' / f'{fn}.md').write_text(build_markdown(p_out, a, fields, args.include_doi_col, candidate_draft=candidate_draft, person_id=pid), encoding='utf-8')
 
     xlsx_name = '拔尖创新人才档案_候选诊断稿_未过审.xlsx' if candidate_draft else '拔尖创新人才档案_汇总.xlsx'
     xlsx_path = out_dir / xlsx_name
-    has_xlsx = write_excel(xlsx_path, profiles, audits, fields_meta, {}, args.include_doi_col, candidate_draft=candidate_draft)
-    main_file = str(xlsx_path) if has_xlsx else write_csv_fallback(out_dir, profiles, audits, fields_meta, args.include_doi_col, candidate_draft=candidate_draft)
+    (out_dir / 'person_index.json').write_text(json.dumps(person_index, ensure_ascii=False, indent=2), encoding='utf-8')
+    has_xlsx = write_excel(xlsx_path, profiles, audits, fields_meta, person_index, args.include_doi_col, candidate_draft=candidate_draft, person_rows=person_rows)
+    main_file = str(xlsx_path) if has_xlsx else write_csv_fallback(out_dir, profiles, audits, fields_meta, args.include_doi_col, candidate_draft=candidate_draft, person_rows=person_rows)
 
     zip_path = ''
     if args.zip_path:
@@ -340,7 +377,7 @@ def main():
                     zf.write(f, f.relative_to(out_dir.parent))
 
     print(json.dumps({
-        'ok': True, 'people': len(profiles), 'excel_format': 'xlsx' if has_xlsx else 'csv(openpyxl未安装)',
+        'ok': True, 'people': len(profiles), 'unique_persons_by_person_id': person_index['unique_person_count_by_person_id'], 'excel_format': 'xlsx' if has_xlsx else 'csv(openpyxl未安装)',
         'is_candidate_draft': candidate_draft, 'renamed_files_for_collision_avoidance': renamed_files,
         'candidates_pending_file': str(out_dir / 'candidates_pending.json') if pending_candidates else '',
         'main_file': main_file, 'out_dir': str(out_dir), 'zip_path': zip_path,

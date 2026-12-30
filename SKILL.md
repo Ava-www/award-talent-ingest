@@ -11,13 +11,15 @@ description: 系统采集获奖人才（诺贝尔奖、菲尔兹奖、图灵奖�
 
 1. **认人先于填数**：每条事实至少核对一个身份锚点（英文原名、出生年/地、母校或导师、官方个人页 URL）。同名陌生人坚决不合并。
 2. **查不到留空 `''`**：字段 `v[i]` 严禁写“没有查到/未查到/未找到/暂无/待补”等占位词；把查过哪些渠道、为什么留空写进记录顶层 `notes`。绝不推断或编造学历、年份、单位、经费、ORCID 或指标。
-3. **证据可追溯（正式交付默认严格门禁）**：每个非空检索事实字段在 `profile.json` 的 `field_evidence` 中绑定 `{url, quote}`（来源 URL + 该网页正文里的**逐字原句**），且该 URL 的正文必须已存入 `sources.json` 供脚本逐字核对。`audit_fields.py` 与 `build_deliverables.py` **默认开启严格模式**：缺证据、缺正文缓存、引句不在正文、学历/亲属/年份与引句语义不对应、API 硬指标手填无 `kind=api` 证据，一律判为 **error 并拦截正式导出**（缺依据的字段宁可留空）。
+3. **证据可追溯（正式交付默认严格门禁）**：每个非空检索事实字段在 `profile.json` 的 `field_evidence` 中绑定 `{url, quote}`（来源 URL + 该网页正文里的**逐字原句**），且该 URL 的正文必须已存入 `sources.json` 供脚本逐字核对。`audit_fields.py` 与 `build_deliverables.py` **默认开启严格模式**：缺证据、缺正文缓存、引句不在正文、学历/亲属/年份与引句语义不对应，一律判为 **error 并拦截正式导出**（缺依据的字段宁可留空）。
+   - **`kind="api"` 仅限 11 个硬指标列白名单** `{51, 53, 56, 65, 71, 72, 73, 77, 78, 79, 80}`，其他列（如父母最高学历 12/13）只要出现 `kind="api"` 直接报 `api_evidence_on_non_api_field` 并继续按正文核验。白名单内的 API 证据**也必须能在 `api_cache/` 找到对应 URL 的真实接口 JSON 响应并核对具体数值/身份/署名/分页链复算值**（如 `72` 对照缓存作者 JSON 的 `works_count`、`77–80` 按游标链从第一页读到底重算），仅有 `kind="api"` 标签或自写引句一律不算数。
+   - **锚定列 `{0,1,2,17,18,20}` 不再免检**：必须用 `profile.url`（官方得主页）在 `--sources` 缓存正文里核对英文姓氏+完整首名、获奖年份、奖项族（图灵/菲尔兹/诺贝尔）与学科线索（找不到官方页匹配时可用对应锚定列单独绑定的合规网页证据补齐），且 `v[0]` 必须符合 `年份-学科-中文姓名` 规则。因此**官方页正文务必写进 `sources.json`**。
 4. **硬指标交给脚本算**：ORCID、论文数、被引、代表作、合作网络指标、经纬度一律通过 `scripts/verify_metrics.py` 核验接口，不手编。
 
 ## 两种运行模式（自动判断，不强迫依赖本地网站）
 
 - **独立交付模式（默认，适配他人电脑 / Codex / ChatGPT 技能环境）**：不依赖任何本地网站。最终产出：
-  - `拔尖创新人才档案_汇总.xlsx`（与网站一致的分组表头与可见 95 列，默认隐藏代表作DOI列 56；含「人物档案」「字段来源与证据」「采集质检与说明」三个工作表）；
+  - `拔尖创新人才档案_汇总.xlsx`（与网站一致的分组表头与可见 95 列，默认隐藏代表作DOI列 56；含「拔尖创新人才档案」「字段来源与证据」「采集质检与说明」「人物去重索引」四个工作表）；
   - 每人一份按 14 组排版的 Markdown 深度档案（带证据链接）与标准 `json` 文件；可选打包 zip 供下载。
 - **数据库联动模式（仅在作者本机或确实有本地数据库时启用）**：当以下两个条件**同时满足**时，在通用交付物之外再执行入库与同步：
   1. 当前 Skill 目录下存在 `scripts/upsert_base.py`（作者私有维护版才有此脚本，公开分享版不含）；
@@ -54,7 +56,8 @@ description: 系统采集获奖人才（诺贝尔奖、菲尔兹奖、图灵奖�
 ### 第 1 步：编号、字段底版与查重
 - 确定 `cn`（中文姓名）、`en`（拉丁原文全名）、`year`（4 位字符串）、`disc`（学科简称：图灵奖=`计算机科学`、菲尔兹奖=`数学`、诺奖按学科写`物理`/`化学`/`生理学或医学`/`经济学`，如库内已有同类记录则与库内写法一致）。
 - 生成 `v`（96 个空字符串）与 `id = f"{year}-{disc}-{cn}"`（这是网站既定的“获奖事件编号”规则）。底版可先填 `v[0]=id, v[1]=cn, v[2]=en, v[17]=奖项名, v[18]=year, v[20]=disc`。
-- **同一人多次获奖与重复编号处理**：若同一人获得两个不同奖项/年份（如辛顿的诺奖与图灵奖），在库内按各自的 `年份-学科-姓名` 建两条独立记录并在 `notes` 中互相注明；但**同一批次中绝不允许出现两个相同的 `id`/`v[0]`**，审计脚本一旦检出重复 `id` 会报 `duplicate_id` 错误并拦截正式导出（`upsert_base.py` 也会直接拒绝同批重复 id），从源头杜绝后写覆盖前写。若补录库内已有人物的获奖记录，**必须沿用库内已有编号与锁定列**，不要自造新编号体系。
+- **同一人多次获奖、稳定 `person_id` 与重复编号处理**：若同一人获得两个不同奖项/年份（如辛顿的诺奖与图灵奖），在库内按各自的 `年份-学科-姓名` 建两条独立记录并在 `notes` 中互相注明；但**同一批次中绝不允许出现两个相同的 `id`/`v[0]`**，审计脚本一旦检出重复 `id` 会报 `duplicate_id` 错误并拦截正式导出（`upsert_base.py` 也会直接拒绝同批重复 id）。
+  - **跨奖项统计人数请用 `person_id`，不要直接数事件行**：为关联同一人的多次获奖事件，每份档案另有稳定人物标识 `person_id`（存放在 `profile.json` 顶层、导出 JSON 顶层、Markdown 头部、`person_index.json` 与 Excel「人物去重索引」工作表；**绝不插入 `v` 的 96 列**，网站底表列结构不变）。`person_id` 默认优先生成自核名 ORCID（`ORCID:0000-...`），无 ORCID 时退化为 `NAME:<规范化英文全名>:B<出生年>`（缺出生年时尾标 `:B?`，跨批关联前建议补 `person_id` 或核名 ORCID）；也可在输入或 `profile.json` 显式传同一个 `person_id` 把同人记录绑在一起。`audit_report.json` 的 `person_index` 自动汇总 `unique_person_count_by_person_id` 与 `multi_award_persons` 多次获奖人清单。
 - 若走数据库联动模式，先拉 `http://127.0.0.1:18769/data` 按中文名或英文原名查重：已存在则本次为“补全/更新模式”（之后用 `upsert_base.py` 的 `updates` 增量格式，不改 `0, 2, 18, 20` 锁定列）。
 
 ### 第 2 步：全分组正文检索与留档
@@ -75,20 +78,23 @@ python3 "<SKILL_DIR>/scripts/verify_metrics.py" \
   --output "<person_dir>/metrics_result.json"
 ```
 
-- **OpenAlex 本人身份严格确认（防同名串号）**：脚本不再靠“名字+国家+发文量”打分自动选人（`works_count` 绝不作为自动确认依据）。只有两条路径会自动采纳并计算指标：
-  1. 已通过 ORCID 官方 `personal-details` 核名的 ORCID，且对应 OpenAlex 节点姓名一致、ORCID 无冲突（最高优先级，也支持输入 JSON 里填 `known_dois` 或命令加 `--known-dois "10.xxx/aaa;10.yyy/bbb"` 之外的首选方案）；
-  2. 用**已知代表作 DOI**（显式传 `--known-dois` / 输入 JSON `known_dois` 数组，或取自 `v[56]` 已核 DOI；优先取诺贝尔奖官网自传/科学背景文件、ACM/IMU 官方传记里列出的论文 DOI）在 OpenAlex 单篇记录中确认该作者署名，并且该篇署名单位或 OpenAlex 历史/现职机构与 `v[21]` 机构相符（或节点 ORCID 官方核名一致）。
-  - 若两条都不满足：脚本输出 `作者身份待核`（附最多 3 个近似候选供人工参考），**论文数 72、被引 73、代表作 51/53/56、合作网络 77–80 一律不自动填写**，绝不张冠李戴。即使手动给了 `input.json` 的 `oa_id`（`oa_id_hint`），也必须同时通过机构或 ORCID 交叉核验才会被采纳。
-- 联网正常且身份确认后，脚本会产出 ORCID 71、代表作 51/53/56、论文数 72、总被引 73、城市方向经纬度 65 以及合作指标 77–80（`--no-network` 可关掉网络指标省请求）：
-  - **77 累计合作者人数**：分页拉取该作者**全部论文**计算真正的生涯累计去重合作者（上限 10000 篇保护）；只有拉齐全量才填入 77，极端高产未拉全时 77 留空并在 `metrics_detail` 与 notes 记录部分统计，**绝不拿近期样本冒充累计**。
-  - **78/79/80**：按 `publication_date:desc` 取最近 `--max-works`（默认 400）篇样本算国际合作比例、跨机构比例与网络密度（4 位小数），`quote` 明确写明样本起止发表日期、纳入论文数、作者总论文数、查询日期与公式。
+- **OpenAlex 本人身份严格确认（防同名串号）**：脚本不再靠“名字+国家+发文量”打分自动选人（`works_count` 绝不作为自动确认依据），姓名与机构核对均按严格规则执行：
+  1. **ORCID 完整姓名核名**：通过 ORCID 官方 `personal-details` 提取嵌套 `family-name.value` 与 `given-names.value`——姓氏须与目标英文姓一致，**首个完整名（长度≥2）必须与目标首个完整名一致**（`Robert Robson` 对 `Richard Robson` 直接拒绝；`G. Brassard` 或 `R. Robson` 这类**只有首字母缩写的来源名/署名一律返回 `initial_or_incomplete` 转人工待核，绝不自动通过**）。若本人确有昵称/中间名署名差异（如 `Bill` 对应 `William`），须在有来源支撑时通过 `--name-variants` 或输入 JSON 的 `name_variants` 数组显式声明**完整变体全名**（仍不接受纯首字母变体）。
+  2. **两条自动确认 OpenAlex 节点的路径**（满足其一且唯一才自动合并指标）：
+     - 路径 A：已核名 ORCID 精确匹配 OpenAlex 节点，且该节点 `display_name` 也满足完整姓名核对、ORCID 无冲突；
+     - 路径 B：**已知代表作 DOI**（显式传 `--known-dois` / 输入 JSON `known_dois` 数组，或取自 `v[56]`）逐篇查 OpenAlex 单篇署名作者（`given_ok` 完整姓名核对），并满足以下交叉条件之一：该节点 ORCID 官方完整核名一致；**或机构身份完整匹配**——按单个机构计算剔除纯结构通用词后的关键词 **Jaccard ≥ 0.6**（或 raw 署名串完整包含目标机构规范串 / Jaccard ≥ 0.75），**共享单个地域泛词不能确认**（如 `University of California, Berkeley` 与 `University of California, San Diego` 只共享 `California` 重合度约 0.25，拒绝；`Columbia` 与 `British Columbia` 0.5 也拒绝）。脚本会扫描最多 6 个候选 DOI 的所有署名作者：**恰好 1 个不同 OpenAlex 节点**符合才自动确认；出现 **≥2 个不同候选节点**时判「作者身份待核（多候选歧义）」，**拒绝遇到第一个匹配者就返回**。
+  - 若以上都不满足：脚本输出 `作者身份待核`（附近似候选供人工参考），**论文数 72、被引 73、代表作 51/53/56、合作网络 77–80 一律不自动填写**。手动给的 `oa_id`（`oa_id_hint`）同样必须通过完整姓名+完整机构/ORCID 交叉核验。
+  - **ORCID 扫描归属（防从多人共用资料抢编号）**：从 `research_sources` 正文自动扫描 ORCID 时，只接受 ORCID 前方 120 字符局部窗口内同时出现目标姓氏与完整首名的候选，再过官方完整核名；若不同来源验证出 **≥2 个不同 ORCID** 都通过核名，判多人资料歧义，**一个都不自动采纳**并在 `notes` 说明，请人工核实唯一编号后显式填 `v[71]`（预填的 `v[71]` 同样过 MOD 11-2 与官方完整核名，核名通过后自动生成缓存证据）。
+- 联网正常且身份确认后，脚本会产出 ORCID 71、代表作 51/53/56、论文数 72、总被引 73、城市方向经纬度 65 以及合作指标 77–80（`--no-network` 可关掉网络指标省请求）。所有 API 接口原始 JSON 响应缓存在 **`api_cache/` 目录**（默认 `<metrics_result.json所在目录>/api_cache`，可用 `--cache-dir` 指定；**缓存文件名是去掉 `api_key` 后完整 URL 的 sha256 前 32 位**）。后续审计/导出请把 `--api-cache` 指向该目录（若与 `profile.json`/`sources.json` 同级会自动探测）：
+  - **77 累计合作者人数**：分页拉取该作者**全部论文**计算真正的生涯累计去重合作者（上限 10000 篇保护）；只有游标到底（`next_cursor` 耗尽）才填入 77，未拉全留空并在 `metrics_detail` 与 notes 记录部分统计，**绝不拿近期样本冒充累计**。审计时也必须能在 `api_cache` 找到完整游标分页链，否则报 `api_response_not_cached`。
+  - **78/79/80**：按 `publication_date:desc` 取最近 `--max-works`（默认 400）篇样本算国际合作比例、跨机构比例与网络密度（4 位小数），`quote` 写明样本起止发表日期、纳入论文数与查询日期。**机构信息缺失单独记录、不混入分母**：78 的分母只统计所有署名作者都带非空 `country_code` 的论文，缺国家信息的论文既不当作国际合作也不当作“非国际合作”拉低分子分母（剔除篇数记在 `metrics_detail.recent_sample_78_80.excluded_missing_country_papers_78`；若有效分母为 0 则 78 留空）；79 同理剔除机构信息不全的论文（`excluded_missing_institution_papers_79`）。研究分析成长过程时，**必须同时读取样本时间范围**（`metrics_detail.recent_sample_78_80.date_start/date_end` 或 quote）与全生涯口径区分使用。
   - **获奖前五年合作指标（研究专用）**：自动按获奖年份 `v[18]` 往前推 5 个完整自然年（`[获奖年-5, 获奖年-1]`，严格不含获奖当年与获奖后）统计“窗口内合作者人数”和“重复合作者比例（合作≥2篇的合作者占比）”，连同窗口起止日期、纳入论文数、查询日期与完整性标记写入结果 JSON 的 **`metrics_detail.pre_award_5y`** 及 `notes`（不新增网站列，不破坏 96 列结构）。
 - 若运行环境 Python 禁联网：查看 `metrics_result.json` 的 `missing_urls_file`（`missing_urls.txt`）和 `cache_dir`。**清单里的 URL 已全部去掉 `api_key`**。用你自己的网页工具逐个访问这些 URL（不要自行加 Key 参数），把返回的 JSON 按 `sha256(line).json` 存进 `cache_dir`（`hashlib.sha256(line.encode('utf-8')).hexdigest()[:32]+'.json'`，其中 `line` 就是 `missing_urls.txt` 里该行 URL 原文，精确算法见 `qa-and-evidence-rules.md` 第 7 节），然后重新运行上面的命令（可加 `--offline` 加速）。完成后你同样会得到完整的 `merged_v` 和 `evidence`。
 
 ### 第 4 步：组装 profile.json 与逐字段证据
 - 以 `metrics_result.json` 的 `merged_v` 为基底，把第 2 步从正文中核实的检索字段（严格按 `fields.json` 对应列索引）填入对应位置，并给每个填入的非空检索字段写 `field_evidence[str(列索引)] = {"url": 来源URL, "quote": 该URL正文里的逐字原句}`（若后来人工核对或替换了代表作 `51`，把 `53`、`56` 同步更新并把 `field_evidence['51']` 更新为该论文的 DOI 链接证据）。
-- 把 `metrics_result.json` 里的 `evidence`（API 来源证据）合并进 `field_evidence`，并把 `metrics_result.json` 的 `metrics_detail`（含全生涯/样本口径元数据与 `pre_award_5y` 获奖前五年指标）保存到 `profile.json` 顶层同名字段 `metrics_detail`（保留在 JSON 与 `notes` 中，供后续研究区分获奖前基础与获奖后机会）。
-- 写好顶层 `id, prize, url（官方个人页）, home（个人主页）, img（头像URL）, notes（核查笔记与留空原因说明）`，保存到 `<person_dir>/profile.json`。
+- 把 `metrics_result.json` 里的 `evidence`（API 来源证据）合并进 `field_evidence`，并把 `metrics_result.json` 的 `metrics_detail`（含全生涯/样本口径元数据与 `pre_award_5y` 获奖前五年指标）与 `person_id` 保存到 `profile.json` 顶层同名字段（保留在 JSON 与导出索引中，供后续研究区分同人多次获奖与样本口径）。
+- 写好顶层 `id, prize, url（官方个人页）, home（个人主页）, img（头像URL）, notes（核查笔记与留空原因说明）`，保存到 `<person_dir>/profile.json`。**请把 `url`（官方得主页）抓到的真实正文一并存进公共 `sources.json`**（锚定列严格核对官方正文；若某页是反爬拦截页 403/空壳，换同奖官方新闻稿页或大学官方得主介绍页，别存空文本冒充官方正文）。
 
 ### 第 5 步：下载与校验头像
 ```bash
@@ -99,23 +105,27 @@ python3 "<SKILL_DIR>/scripts/fetch_photo.py" --file "<本地图片路径>" --out
 确认输出 `ok: true`（若环境无 Pillow，会保存原始图片字节并在输出 `note` 如实说明，不要谎称已转 JPEG）。实在没有官方肖像就不伪造图片，在 `notes` 说明“官网无公开高清肖像，使用姓名占位”。
 
 ### 第 6 步：全字段质量审计（严格证据默认门禁）
-在准备生成交付物前，对所有人统一运行（`--sources` 必传，脚本默认开启严格证据模式）：
+在准备生成交付物前，对所有人统一运行（`--sources` 必传，脚本默认开启严格证据模式；`--api-cache` 指向 `verify_metrics.py` 缓存目录，若缓存目录在 `sources.json` 同级会自动探测）：
 
 ```bash
 python3 "<SKILL_DIR>/scripts/audit_fields.py" \
   --profile "award_talent_work/persons" \
   --sources "award_talent_work/sources.json" \
+  --api-cache "award_talent_work/api_cache" \
   --out "award_talent_work/audit_report.json"
 ```
 
 - 若退出码非 0（存在 error）：打开 `audit_report.json` 逐条处理：
   - `placeholder` → 改为 `''` 并写进 `notes`；
   - `orcid_checksum` / `geo_format` → 重核或留空；
-  - `missing_evidence` / `missing_api_evidence` → 为事实字段补 `{url, quote}` 证据（API 硬指标必须重跑 `verify_metrics.py` 获取 `kind='api'` 证据，不可手填）；
+  - `missing_evidence` / `missing_api_evidence` → 为事实字段补 `{url, quote}` 证据（API 硬指标必须重跑 `verify_metrics.py` 获取 `kind='api'` 证据与缓存，不可手填）；
+  - `api_evidence_on_non_api_field` → 非 API 白名单字段用了 `kind='api'`，去掉该标签并补真实网页 URL + 原文引句；
+  - `api_response_not_cached` / `api_value_mismatch` / `api_identity_mismatch` / `inconsistent_author_id` → API 数值在 `api_cache` 原始 JSON 中不存在、数值不一致或身份/作者节点不一致：一律以 `verify_metrics.py` 在 `--api-cache` 下重新实跑产出的 `found`/`merged_v` 与 `evidence` 为准（已证实的数值/身份错配**即使加 `--no-strict-evidence` 也不会放行**）；注意手动替换代表作 `51` 后不要再保留 `kind='api'` 标签，除非对应 DOI 真的在 `api_cache` 里且含本人署名；
+  - `anchor_official_url_missing` / `anchor_official_source_not_cached` / `anchor_official_mismatch` / `anchor_id_format_mismatch` → 补 `profile.url` 并把官方页正文写进 `sources.json`，核对中文/英文姓名、年份、奖项与学科是否与官方名单对应、编号是否符合 `年份-学科-中文姓名`；
   - `sources_not_provided` / `source_not_cached` → 把对应来源网页的实际正文补进 `sources.json`（`[{url, text}]`）；
   - `quote_not_in_source` / `quote_too_short` → 回到该 URL 的真实 `text` 里复制原句替换 `quote`（若正文没有这句话支撑，宁可把该字段值清空并在 `notes` 说明证据不足）；
   - `semantic_evidence_mismatch`（学历字段引句无学历/学位线索）/ `kinship_evidence_mismatch`（引句缺对应亲属称谓）/ `year_value_not_in_quote`（填写的年份不在引句中）→ 重新换用真正支撑该字段、且包含对应信息的原文句子；实在找不到就把该字段留空（例如“母亲是小学教师”只能填母亲职业，不能用来填母亲最高学历）；
-  - `duplicate_id` → 同批两条记录撞编号，核对是否重复采集；若确为同一人两次获奖，按各自获奖年份生成独立编号并互注；
+  - `duplicate_id` → 同批两条记录撞编号，核对是否重复采集；若确为同一人两次获奖，按各自获奖年份生成独立编号，共用同一 `person_id`（优先用核名 ORCID 自动生成）并在 `notes` 互注（跨奖项人数按 `audit_report.json` 的 `person_index.unique_person_count_by_person_id` 去重）；
   - 年份倒挂类 `year_order` → 回查 CV 修正年份。
 - 修正后重跑审计直到 `ok: true`。审计严格模式可通过 `--no-strict-evidence` 关闭供调试预览，但正式交付绝不应关闭。
 
@@ -126,6 +136,7 @@ python3 "<SKILL_DIR>/scripts/audit_fields.py" \
 python3 "<SKILL_DIR>/scripts/build_deliverables.py" \
   --profiles "award_talent_work/persons" \
   --sources "award_talent_work/sources.json" \
+  --api-cache "award_talent_work/api_cache" \
   --out-dir "拔尖创新人才档案输出" \
   --zip "拔尖创新人才档案交付包.zip"
 ```
